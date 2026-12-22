@@ -1,22 +1,83 @@
 import type { PlayerProfile } from '../core/catalog';
 import type { RunSummary } from '../core/simulation';
 import { Canvas2DRunnerEngine } from './Canvas2DRunnerEngine';
-import {
-  MetroRunnerEngine,
-  acquireWebGL2Context,
-  type HudLiveCounters,
-  type HudState,
-  type RunnerEngine,
+import type {
+  HudLiveCounters,
+  HudState,
+  RunnerEngine,
 } from './MetroRunnerEngine';
 import { SoundEngine } from './sound';
 
+export interface AcquiredWebGL2 {
+  canvas: HTMLCanvasElement;
+  context: WebGL2RenderingContext;
+  antialias: boolean;
+  software: boolean;
+}
+
 /**
- * Boots the full Three.js WebGL2 3D runner when a clean WebGL2 context can be
- * acquired, and silently falls back to the 2.5D perspective Canvas2D engine when
- * WebGL2 is unavailable (e.g. Linux Mesa/llvmpipe BindToCurrentSequence failures)
- * — ensuring zero THREE.WebGLRenderer console errors and 100% playable graphics.
+ * Safely probes and acquires a WebGL2 context BEFORE instantiating
+ * THREE.WebGLRenderer so broken drivers (e.g. Linux Mesa/llvmpipe) cleanly fall
+ * back to Canvas2DRunnerEngine without logging WebGL errors.
  */
+function acquireWebGL2Context(preferAntialias: boolean): AcquiredWebGL2 | null {
+  if (typeof document === 'undefined') return null;
+  const attempts: Array<{ antialias: boolean; powerPreference?: WebGLPowerPreference }> =
+    preferAntialias
+      ? [
+          { antialias: true, powerPreference: 'high-performance' },
+          { antialias: false, powerPreference: 'default' },
+          { antialias: false },
+        ]
+      : [{ antialias: false, powerPreference: 'default' }, { antialias: false }];
+
+  for (const attrs of attempts) {
+    try {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('webgl2', {
+        alpha: false,
+        antialias: attrs.antialias,
+        depth: true,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        powerPreference: attrs.powerPreference,
+      }) as WebGL2RenderingContext | null;
+      if (ctx && !ctx.isContextLost()) {
+        const info = ctx.getExtension('WEBGL_debug_renderer_info');
+        const name = ctx.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : ctx.RENDERER);
+        const software = /swiftshader|llvmpipe|softpipe|swrast/i.test(String(name));
+        return { canvas, context: ctx, antialias: attrs.antialias, software };
+      }
+    } catch {
+      // Try next profile
+    }
+  }
+  return null;
+}
+
+// Only fetch Three.js when this device can use it. Mesa also drives real
+// GPUs, so match specific software rasterizers rather than a driver vendor.
+export async function prepareRenderer(profile: PlayerProfile) {
+  const preference = new URLSearchParams(window.location.search).get('renderer');
+  if (preference === '2d') return null;
+  const webgl = acquireWebGL2Context(profile.quality === 'high');
+  if (!webgl) return null;
+  if (!webgl.software || preference === '3d') {
+    try {
+      const { MetroRunnerEngine } = await import('./MetroRunnerEngine');
+      return { webgl, MetroRunnerEngine };
+    } catch (error) {
+      console.warn('Unable to load the 3D renderer. Using Canvas.', error);
+    }
+  }
+  webgl.context.getExtension('WEBGL_lose_context')?.loseContext();
+  return null;
+}
+
+export type PreparedRenderer = Awaited<ReturnType<typeof prepareRenderer>>;
+
 export function createRunnerEngine(
+  renderer: PreparedRenderer,
   container: HTMLElement,
   profile: PlayerProfile,
   sound: SoundEngine,
@@ -24,29 +85,15 @@ export function createRunnerEngine(
   onRunEnd: (summary: RunSummary) => void,
   onLiveTick?: (live: HudLiveCounters) => void,
 ): RunnerEngine {
-  const params =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const force2D = params?.get('renderer') === '2d';
-
-  if (!force2D) {
-    const webgl = acquireWebGL2Context(profile.quality === 'high');
-    if (webgl) {
-      try {
-        return new MetroRunnerEngine(
-          container,
-          profile,
-          sound,
-          onHud,
-          onRunEnd,
-          webgl,
-          onLiveTick,
-        );
-      } catch {
-        // Clear any partially attached canvas before initializing Canvas2D fallback
-        container.innerHTML = '';
-      }
+  if (renderer && !renderer.webgl.context.isContextLost()) {
+    try {
+      return new renderer.MetroRunnerEngine(
+        container, profile, sound, onHud, onRunEnd, renderer.webgl, onLiveTick,
+      );
+    } catch (error) {
+      console.warn('Unable to initialise 3D graphics. Using Canvas.', error);
+      container.replaceChildren();
     }
   }
-
   return new Canvas2DRunnerEngine(container, profile, sound, onHud, onRunEnd, onLiveTick);
 }

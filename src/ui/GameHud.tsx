@@ -26,6 +26,10 @@ import {
   SuperSneakersIcon,
 } from './Icons';
 
+function setCounter(element: HTMLElement | null, value: string) {
+  if (element && element.textContent !== value) element.textContent = value;
+}
+
 export interface GameHudHandle {
   updateLive: (live: HudLiveCounters) => void;
 }
@@ -113,33 +117,25 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
     ref,
     () => ({
       updateLive(live: HudLiveCounters) {
-        if (scoreRef.current) {
-          scoreRef.current.textContent = live.score.toString().padStart(6, '0');
-        }
-        if (distanceRef.current) {
-          distanceRef.current.textContent = `${live.distance}m`;
-        }
-        if (tokensRef.current) {
-          tokensRef.current.textContent = String(live.tokens);
-        }
-        if (multRef.current) {
-          multRef.current.textContent = `x${live.multiplier}`;
-        }
+        setCounter(scoreRef.current, live.score.toString().padStart(6, '0'));
+        setCounter(distanceRef.current, `${live.distance}m`);
+        setCounter(tokensRef.current, String(live.tokens));
+        setCounter(multRef.current, `x${live.multiplier}`);
         if (hoverBarRef.current) {
           hoverBarRef.current.style.width = `${Math.round(live.hoverboardCooldownRatio * 100)}%`;
         }
         if (hoverSubRef.current) {
-          hoverSubRef.current.textContent = live.hoverboardActive
-            ? 'SHIELD ON'
+          setCounter(hoverSubRef.current, live.hoverboardActive
+            ? `${Math.ceil(live.activePowerUps.find(p => p.type === 'hoverboard')?.remaining ?? 0)}s`
             : live.hoverboardReady
               ? 'TAP / SPACE'
-              : `${Math.round(live.hoverboardCooldownRatio * 100)}%`;
+              : `${Math.round(live.hoverboardCooldownRatio * 100)}%`);
         }
         if (headstartWrapRef.current) {
           headstartWrapRef.current.style.display = live.headstartRemaining > 0.05 ? 'flex' : 'none';
         }
         if (headstartSecRef.current && live.headstartRemaining > 0) {
-          headstartSecRef.current.textContent = `${live.headstartRemaining.toFixed(1)}s`;
+          setCounter(headstartSecRef.current, `${live.headstartRemaining.toFixed(1)}s`);
         }
         if (speedLinesRef.current) {
           speedLinesRef.current.style.opacity = live.kaapiActive || live.headstartActive ? '1' : '0';
@@ -248,7 +244,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
                   onClick={onToggleAnnouncer}
                   aria-label={profile.announcerEnabled ? 'Mute Station Announcer' : 'Enable Station Announcer'}
                   title={profile.announcerEnabled ? 'Station Announcer: ON' : 'Station Announcer: OFF'}
-                  className={`hidden sm:flex min-w-[44px] min-h-[44px] rounded-xl border-[3px] border-[#1A1423] shadow-[0_3px_0_#1A1423] active:translate-y-0.5 items-center justify-center cursor-pointer ${
+                  className={`hud-extra hidden sm:flex min-w-[44px] min-h-[44px] rounded-xl border-[3px] border-[#1A1423] shadow-[0_3px_0_#1A1423] active:translate-y-0.5 items-center justify-center cursor-pointer ${
                     profile.announcerEnabled ? 'bg-[#2DC653] text-[#1A1423]' : 'bg-[#1A1423]/88 text-white/60'
                   }`}
                 >
@@ -259,7 +255,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
                   type="button"
                   onClick={() => onToggleQuality(profile.quality === 'high' ? 'eco' : 'high')}
                   aria-label="Toggle Graphics Quality"
-                  className="hidden md:flex min-h-[44px] px-3 rounded-xl bg-[#1A1423]/92 text-white border-[3px] border-white/25 shadow-[0_3px_0_#1A1423] active:translate-y-0.5 items-center justify-center font-display text-xs tracking-wider cursor-pointer"
+                  className="hud-extra hidden md:flex min-h-[44px] px-3 rounded-xl bg-[#1A1423]/92 text-white border-[3px] border-white/25 shadow-[0_3px_0_#1A1423] active:translate-y-0.5 items-center justify-center font-display text-xs tracking-wider cursor-pointer"
                 >
                   {profile.quality === 'high' ? 'HIGH' : 'ECO'}
                 </button>
@@ -351,7 +347,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
 
           {/* BILINGUAL NAMMA METRO STATION ARRIVAL BANNER */}
           {hud.stationBannerVisible && station && (
-            <div className="w-full flex justify-center px-2 [@media(max-height:500px)]:-mt-11">
+            <div className="hud-station w-full flex justify-center px-2">
               <div className="max-w-[340px] sm:max-w-[420px] [@media(max-height:500px)]:max-w-[290px] w-full rounded-xl bg-[#1A1423]/94 border-[3px] border-[#FFD60A] shadow-[0_4px_0_#1A1423] overflow-hidden">
                 <div className="h-1 w-full flex">
                   <div className="w-1/2 bg-[#FFD60A]" />
@@ -387,7 +383,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
         </div>
 
         {/* CENTER-UPPER FLOATING COMIC CALLOUT */}
-        <div className="flex-1 flex items-start justify-center pt-5">
+        <div className={`hud-callout ${hud.stationBannerVisible ? 'has-station' : ''} flex-1 flex items-start justify-center pt-2`}>
           {hud.callout && (
             <div
               key={hud.callout.id}
@@ -395,7 +391,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
               style={{ borderColor: hud.callout.color }}
             >
               <span
-                className="inline-block skew-x-6 font-display text-base sm:text-xl tracking-wide whitespace-nowrap"
+                className="inline-block skew-x-6 font-display text-sm sm:text-lg tracking-wide text-center"
                 style={{ color: hud.callout.color }}
               >
                 {hud.callout.text}
@@ -408,7 +404,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
         <div className="flex flex-col gap-2 w-full">
           <div className="flex items-end justify-between gap-2 w-full">
             {/* Bottom-Left: 3-Second Headstart Button + Circular Power-Up Rings (ref-driven!) */}
-            <div className="flex items-center gap-2 min-h-[52px]">
+            <div className="flex flex-wrap-reverse min-w-0 items-center gap-1.5 min-h-[52px]">
               <button
                 ref={headstartWrapRef}
                 type="button"
@@ -416,7 +412,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
                 onClick={onActivateHeadstart}
                 style={{ display: hud.headstartAvailable ? 'flex' : 'none' }}
                 aria-label="Activate 250m Express Headstart"
-                className="pointer-events-auto min-h-[50px] px-3.5 py-2 rounded-2xl bg-[#7B2CBF] hover:bg-[#9333EA] text-white border-[3px] border-[#FFD60A] shadow-[0_4px_0_#1A1423] active:translate-y-0.5 items-center gap-2 cursor-pointer"
+                className="pointer-events-auto min-h-[50px] px-2 sm:px-3.5 py-2 rounded-2xl bg-[#7B2CBF] hover:bg-[#9333EA] text-white border-[3px] border-[#FFD60A] shadow-[0_4px_0_#1A1423] active:translate-y-0.5 items-center gap-2 cursor-pointer"
               >
                 <HeadstartIcon className="w-5 h-5 shrink-0" />
                 <div className="text-left leading-tight">
@@ -440,7 +436,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
                       ringWrapRefs.current[slotKey] = el;
                     }}
                     style={{ display: initialActive ? 'flex' : 'none' }}
-                    className="relative w-12 h-12 rounded-full bg-[#1A1423]/94 border-[2.5px] border-[#1A1423] shadow-[0_3px_0_#1A1423] items-center justify-center shrink-0"
+                    className="relative size-10 sm:size-12 rounded-full bg-[#1A1423]/94 border-[2.5px] border-[#1A1423] shadow-[0_3px_0_#1A1423] items-center justify-center shrink-0"
                   >
                     <svg className="absolute inset-0 w-full h-full -rotate-90" viewBox="0 0 48 48">
                       <circle cx="24" cy="24" r={RING_RADIUS} stroke="rgba(255,255,255,0.18)" strokeWidth="4" fill="none" />
@@ -472,7 +468,7 @@ export const GameHud = forwardRef<GameHudHandle, GameHudProps>(function GameHud(
               onClick={onActivateHoverboard}
               disabled={!hud.hoverboardReady}
               aria-label="Activate Auto Hoverboard Shield"
-              className={`pointer-events-auto relative overflow-hidden min-h-[52px] px-3.5 sm:px-4 py-2 rounded-2xl border-[3px] border-[#1A1423] shadow-[0_4px_0_#1A1423] flex items-center gap-2 transition-transform cursor-pointer ${
+              className={`pointer-events-auto shrink-0 relative overflow-hidden min-h-[52px] px-2 sm:px-4 py-2 rounded-2xl border-[3px] border-[#1A1423] shadow-[0_4px_0_#1A1423] flex items-center gap-2 transition-transform cursor-pointer ${
                 hud.hoverboardActive
                   ? 'bg-[#00F5D4] text-[#1A1423]'
                   : hud.hoverboardReady

@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ELEVATED_STATIONS,
-  loadProfile,
   saveProfile,
   type CharacterId,
   type GraphicsQuality,
@@ -19,7 +18,7 @@ import {
   type RunSummary,
   type RunnerAction,
 } from './core/simulation';
-import { createRunnerEngine } from './engine/createRunnerEngine';
+import { createRunnerEngine, type PreparedRenderer } from './engine/createRunnerEngine';
 import type { HudState, RunnerEngine } from './engine/MetroRunnerEngine';
 import { SoundEngine } from './engine/sound';
 import { ErrorBoundary } from './ui/ErrorBoundary';
@@ -57,9 +56,14 @@ function createInitialHud(profile: PlayerProfile): HudState {
   };
 }
 
-function NammaRunnerApp() {
-  const [profile, setProfile] = useState<PlayerProfile>(() => loadProfile());
-  const [hud, setHud] = useState<HudState>(() => createInitialHud(loadProfile()));
+interface AppProps {
+  renderer: PreparedRenderer;
+  initialProfile: PlayerProfile;
+}
+
+function NammaRunnerApp({ renderer, initialProfile }: AppProps) {
+  const [profile, setProfile] = useState(initialProfile);
+  const [hud, setHud] = useState<HudState>(() => createInitialHud(profile));
   const [shopOpen, setShopOpen] = useState(false);
   const [shopTab, setShopTab] = useState<ShopTab>('characters');
   const [webglError, setWebglError] = useState<string | null>(null);
@@ -76,41 +80,34 @@ function NammaRunnerApp() {
   const modeRef = useRef(hud.mode);
   const shopOpenRef = useRef(shopOpen);
 
-  // Single-action-per-swipe tracking so 1 swipe left/right ALWAYS moves exactly 1 lane
-  const touchAnchorRef = useRef<{
+  const gesture = useRef<{
+    id: number;
     x: number;
     y: number;
-    active: boolean;
-    acted: boolean;
-    lastAction: RunnerAction;
-    movedDist: number;
-  }>({
-    x: 0,
-    y: 0,
-    active: false,
-    acted: false,
-    lastAction: 'none',
-    movedDist: 0,
-  });
-  const lastTapTsRef = useRef<number>(0);
+    started: number;
+    action: RunnerAction;
+    travel: number;
+  } | null>(null);
+  const lastTap = useRef<{ x: number; y: number; time: number } | null>(null);
 
-  profileRef.current = profile;
   modeRef.current = hud.mode;
   shopOpenRef.current = shopOpen;
 
   // Mirror current game state to document.body.dataset.state
   useEffect(() => {
     document.body.dataset.state = hud.mode;
+    gesture.current = null;
+    lastTap.current = null;
   }, [hud.mode]);
 
   // Persist profile and push updates to engine
   const updateProfileState = useCallback((updater: (prev: PlayerProfile) => PlayerProfile) => {
-    setProfile((prev) => {
-      const next = updater(prev);
-      saveProfile(next);
-      engineRef.current?.updateProfile(next);
-      return next;
-    });
+    const next = updater(profileRef.current);
+    if (next === profileRef.current) return;
+    profileRef.current = next;
+    setProfile(next);
+    saveProfile(next);
+    engineRef.current?.updateProfile(next);
   }, []);
 
   // Mount Three.js engine once inside isolated container ref
@@ -126,19 +123,15 @@ function NammaRunnerApp() {
     let engine: RunnerEngine | null = null;
     try {
       engine = createRunnerEngine(
+        renderer,
         container,
         profileRef.current,
         sound,
         (nextHud) => setHud(nextHud),
         (summary: RunSummary) => {
-          setProfile((prev) => {
-            const { profile: updated, newlyCompletedMissions, bonusTokens } =
-              applyRunToProfile(prev, summary);
-            saveProfile(updated);
-            engineRef.current?.updateProfile(updated);
-            setRunBonuses({ missions: newlyCompletedMissions, tokens: bonusTokens });
-            return updated;
-          });
+          const result = applyRunToProfile(profileRef.current, summary);
+          updateProfileState(() => result.profile);
+          setRunBonuses({ missions: result.newlyCompletedMissions, tokens: result.bonusTokens });
         },
         (live) => {
           hudRef.current?.updateLive(live);
@@ -161,16 +154,19 @@ function NammaRunnerApp() {
         engineRef.current?.pause();
       }
     };
+    const onBlur = () => engineRef.current?.pause();
+    window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
+      window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
       engine?.dispose();
       engineRef.current = null;
       sound.dispose();
       soundRef.current = null;
     };
-  }, []);
+  }, [renderer, updateProfileState]);
 
   // Strictly gesture-gated audio unlock
   const unlockAudio = useCallback(() => {
@@ -226,6 +222,7 @@ function NammaRunnerApp() {
   const handleToggleMute = useCallback(() => {
     unlockAudio();
     updateProfileState((p) => ({ ...p, soundMuted: !p.soundMuted }));
+    if (!profileRef.current.soundMuted) unlockAudio();
   }, [unlockAudio, updateProfileState]);
 
   const handleToggleAnnouncer = useCallback(() => {
@@ -285,12 +282,15 @@ function NammaRunnerApp() {
   // Full desktop keyboard support
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLButtonElement &&
+          e.target.matches(':focus-visible')) return;
       soundRef.current?.unlockFromGesture();
       const key = e.key;
       const lower = key.toLowerCase();
 
       if (lower === 'm') {
-        updateProfileState((p) => ({ ...p, soundMuted: !p.soundMuted }));
+        handleToggleMute();
         return;
       }
 
@@ -360,122 +360,76 @@ function NammaRunnerApp() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleLobby, handleResume, handleStart, updateProfileState]);
+  }, [handleLobby, handleResume, handleStart, handleToggleMute]);
 
-  // Crisp 1-swipe = 1-lane-step touch gesture detection (never shoots to the extreme edge on 1 swipe!)
-  const handleTouchStart = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      unlockAudio();
-      if (modeRef.current !== 'playing' || shopOpenRef.current) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button')) return;
-      const t = e.touches[0];
-      if (!t) return;
-      touchAnchorRef.current = {
-        x: t.clientX,
-        y: t.clientY,
-        active: true,
-        acted: false,
-        lastAction: 'none',
-        movedDist: 0,
-      };
-    },
-    [unlockAudio],
-  );
+  // Track a single pointer through release, even when a fast flick leaves the canvas.
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || e.button !== 0 || modeRef.current !== 'playing') return;
+    if (shopOpenRef.current || (e.target as Element).closest('button')) return;
+    unlockAudio();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    gesture.current = {
+      id: e.pointerId, x: e.clientX, y: e.clientY,
+      action: 'none', travel: 0, started: e.timeStamp,
+    };
+  };
 
-  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    const anchor = touchAnchorRef.current;
-    if (!anchor.active || modeRef.current !== 'playing' || shopOpenRef.current) return;
-    const t = e.touches[0];
-    if (!t) return;
-
-    const dx = t.clientX - anchor.x;
-    const dy = t.clientY - anchor.y;
-    anchor.movedDist = Math.max(anchor.movedDist, Math.hypot(dx, dy));
-
-    if (!anchor.acted) {
-      const action = classifySwipeGesture(dx, dy, 40);
-      if (action !== 'none') {
-        engineRef.current?.queueAction(action);
-        anchor.acted = true;
-        anchor.lastAction = action;
-        anchor.x = t.clientX;
-        anchor.y = t.clientY;
-      }
-      return;
-    }
-
-    // Only allow one intentional mid-air follow-up: swipe down to fast-fall after swiping up to jump.
-    // Horizontal swipes NEVER fire twice from a single finger drag!
-    if (anchor.lastAction === 'jump' && dy >= 52 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-      engineRef.current?.queueAction('roll');
-      anchor.lastAction = 'roll';
-    }
-  }, []);
-
-  const handleTouchEnd = useCallback(() => {
-    const anchor = touchAnchorRef.current;
-    if (!anchor.active) return;
-    anchor.active = false;
-
-    if (!anchor.acted && anchor.movedDist < 18 && modeRef.current === 'playing' && !shopOpenRef.current) {
-      const now = performance.now();
-      if (now - lastTapTsRef.current < 280) {
-        engineRef.current?.activateHoverboard();
-        lastTapTsRef.current = 0;
-      } else {
-        lastTapTsRef.current = now;
-      }
-    }
-  }, []);
-
-  // Mouse drag fallback for desktop / trackpad testing (1 drag = 1 lane step)
-  const handleMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      unlockAudio();
-      if (modeRef.current !== 'playing' || shopOpenRef.current) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button')) return;
-      touchAnchorRef.current = {
-        x: e.clientX,
-        y: e.clientY,
-        active: true,
-        acted: false,
-        lastAction: 'none',
-        movedDist: 0,
-      };
-    },
-    [unlockAudio],
-  );
-
-  const handleMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const anchor = touchAnchorRef.current;
-    if (!anchor.active || anchor.acted || modeRef.current !== 'playing' || shopOpenRef.current) return;
-    const dx = e.clientX - anchor.x;
-    const dy = e.clientY - anchor.y;
-    const action = classifySwipeGesture(dx, dy, 40);
-    if (action !== 'none') {
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = gesture.current;
+    if (!start || e.pointerId !== start.id || modeRef.current !== 'playing') return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    start.travel = Math.max(start.travel, Math.hypot(dx, dy));
+    if (start.action === 'none') {
+      const action = classifySwipeGesture(dx, dy, e.pointerType === 'touch' ? 30 : 40);
+      if (action === 'none') return;
       engineRef.current?.queueAction(action);
-      anchor.acted = true;
-      anchor.lastAction = action;
+      lastTap.current = null;
+      start.action = action;
+      start.x = e.clientX;
+      start.y = e.clientY;
+    } else if (start.action === 'jump') {
+      if (dy < 0) {
+        start.y = e.clientY;
+        start.x = e.clientX;
+      } else if (dy >= 48 && dy > Math.abs(dx) * 1.25) {
+        engineRef.current?.queueAction('roll');
+        start.action = 'roll';
+      }
     }
-  }, []);
+  };
 
-  const handleMouseUp = useCallback(() => {
-    touchAnchorRef.current.active = false;
-  }, []);
+  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const start = gesture.current;
+    if (!start || e.pointerId !== start.id) return;
+    onPointerMove(e);
+    gesture.current = null;
+    if (start.travel >= 16 || e.timeStamp - start.started > 280 || start.action !== 'none') return;
+    const tap = lastTap.current;
+    if (tap && e.timeStamp - tap.time < 280 && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 60) {
+      engineRef.current?.activateHoverboard();
+      lastTap.current = null;
+    } else {
+      lastTap.current = { x: e.clientX, y: e.clientY, time: e.timeStamp };
+    }
+  };
+
+  const cancelPointer = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (gesture.current?.id === e.pointerId) {
+      gesture.current = null;
+      lastTap.current = null;
+    }
+  };
 
   return (
     <div
       className="fixed inset-0 w-full h-full overflow-hidden bg-[#1A1423] select-none"
-      style={{ touchAction: 'none' }}
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
-      onTouchCancel={handleTouchEnd}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
+      style={{ touchAction: hud.mode === 'playing' ? 'none' : 'manipulation' }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={cancelPointer}
+      onLostPointerCapture={cancelPointer}
     >
       {/* Isolated 3D WebGL Canvas Mount — zero React children inside! */}
       <div ref={mountRef} className="fixed inset-0 w-full h-full z-0" />
@@ -581,10 +535,10 @@ function NammaRunnerApp() {
   );
 }
 
-export default function App() {
+export default function App(props: AppProps) {
   return (
     <ErrorBoundary>
-      <NammaRunnerApp />
+      <NammaRunnerApp {...props} />
     </ErrorBoundary>
   );
 }

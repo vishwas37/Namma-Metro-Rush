@@ -1,3 +1,4 @@
+import type { AcquiredWebGL2 } from './createRunnerEngine';
 import * as THREE from 'three';
 import {
   BILLBOARDS,
@@ -20,10 +21,12 @@ import {
 import { selectNextChunk, type LevelChunk } from '../core/chunks';
 import {
   DRONE_FLIGHT_Y,
-  FIXED_DT,
+  SimulationClock,
   HEADSTART_DISTANCE,
   HEADSTART_WINDOW,
-  HOVERBOARD_COOLDOWN,
+  bounceFromHazard,
+  METRES_PER_UNIT,
+  getBoardCooldown,
   LANE_POSITIONS,
   MAX_FRAME_DT,
   STUMBLE_CHASE_WINDOW,
@@ -155,12 +158,6 @@ export interface RunnerEngine {
   dispose(): void;
 }
 
-export interface AcquiredWebGL2 {
-  canvas: HTMLCanvasElement;
-  context: WebGL2RenderingContext;
-  antialias: boolean;
-}
-
 interface ActiveHazard extends HazardCollider {
   trainSlot: PooledTrainSlot | null;
   obstacleSlot: PooledObstacleSlot | null;
@@ -203,43 +200,6 @@ function readWeatherOverride(): WeatherMode | null {
   if (typeof window === 'undefined') return null;
   const w = new URLSearchParams(window.location.search).get('weather');
   if (w === 'sunny' || w === 'light_rain' || w === 'heavy_monsoon') return w;
-  return null;
-}
-
-/**
- * Safely probes and acquires a WebGL2 context BEFORE instantiating
- * THREE.WebGLRenderer so broken drivers (e.g. Linux Mesa/llvmpipe) cleanly fall
- * back to Canvas2DRunnerEngine without logging WebGL errors.
- */
-export function acquireWebGL2Context(preferAntialias: boolean): AcquiredWebGL2 | null {
-  if (typeof document === 'undefined') return null;
-  const attempts: Array<{ antialias: boolean; powerPreference?: WebGLPowerPreference }> =
-    preferAntialias
-      ? [
-          { antialias: true, powerPreference: 'high-performance' },
-          { antialias: false, powerPreference: 'default' },
-          { antialias: false },
-        ]
-      : [{ antialias: false, powerPreference: 'default' }, { antialias: false }];
-
-  for (const attrs of attempts) {
-    try {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('webgl2', {
-        alpha: false,
-        antialias: attrs.antialias,
-        depth: true,
-        stencil: false,
-        preserveDrawingBuffer: false,
-        powerPreference: attrs.powerPreference,
-      }) as WebGL2RenderingContext | null;
-      if (ctx && !ctx.isContextLost()) {
-        return { canvas, context: ctx, antialias: attrs.antialias };
-      }
-    } catch {
-      // Try next profile
-    }
-  }
   return null;
 }
 
@@ -381,7 +341,13 @@ export class MetroRunnerEngine implements RunnerEngine {
   private currentFov = 60;
   private framing: CameraFraming = computeCameraFraming(1280, 720);
   private time = 0;
-  private accumulator = 0;
+  private lastSceneryDistance = 0;
+  private previousDistance = 0;
+  private readonly clock = new SimulationClock();
+  private readonly advanceRun = (dt: number) => {
+    this.stepFixedSimulation(dt);
+    return this.mode === 'playing';
+  };
   private rafId: number | null = null;
   private lastFrameMs = 0;
   private hudSyncTimer = 0;
@@ -442,20 +408,13 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.renderer.toneMappingExposure = 1.14;
     this.renderer.setSize(width, height, false);
 
-    // Detect software WebGL rasterizers (SwiftShader / llvmpipe) to keep rendering fast
-    try {
-      const dbg = context.getExtension('WEBGL_debug_renderer_info');
-      const glRenderer = String(
-        dbg ? context.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : context.getParameter(context.RENDERER),
-      );
-      this.isSoftwareGl = /swiftshader|llvmpipe|softpipe|mesa/i.test(glRenderer);
-    } catch {
-      this.isSoftwareGl = false;
-    }
-
+    this.isSoftwareGl = webgl.software;
     this.applyQualitySettings(this.currentQuality);
 
-    this.boundOnContextLost = (e: Event) => e.preventDefault();
+    this.boundOnContextLost = (e: Event) => {
+      e.preventDefault();
+      this.pause();
+    };
     this.boundOnContextRestored = () => {
       if (!this.disposed) this.renderer.render(this.scene, this.camera);
     };
@@ -500,15 +459,6 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.scene.add(this.chaserRig.root);
 
     // Lobby showcase parked BEML Purple Line train right behind the runner
-    const lobbySlot = this.pools.acquireTrain('train_static', 'purple');
-    if (lobbySlot) {
-      this.lobbyTrainMesh = lobbySlot.mesh;
-      this.lobbyTrainMesh.position.set(LANE_POSITIONS[0], 0, -10.5);
-      this.lobbyTrainMesh.visible = true;
-      // Release back to pool only when run starts, or keep dedicated static lobby placement
-      this.pools.releaseTrain(lobbySlot);
-    }
-    // Use a lightweight visual reference to the first pooled static train while in title mode
     this.lobbyTrainMesh = this.pools.acquireTrain('train_static', 'purple')?.mesh ?? new THREE.Group();
     this.lobbyTrainMesh.position.set(LANE_POSITIONS[0], 0, -10.5);
 
@@ -540,7 +490,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.currentQuality = quality;
     const rawDpr = window.devicePixelRatio || 1;
     const maxDpr = this.isSoftwareGl
-      ? 0.85
+      ? 0.85 - this.adaptiveQualityStep * 0.12
       : quality === 'high'
         ? this.adaptiveQualityStep === 0
           ? 1.75
@@ -553,7 +503,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     const allowShadows =
       !this.isSoftwareGl && quality === 'high' && this.adaptiveQualityStep < 2;
     this.renderer.shadowMap.enabled = allowShadows;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     if (this.sunLight) {
       this.sunLight.castShadow = allowShadows;
     }
@@ -978,7 +928,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       // Clouds
       for (let i = 0; i < this.cloudItems.length; i++) {
         const c = this.cloudItems[i];
-        c.z += forwardStep * 0.25 + 0.015;
+        c.z += forwardStep * 0.3;
         if (c.z > 32) c.z -= 252;
         _dummy.position.set(c.x, c.y, c.z);
         _dummy.rotation.set(0, c.rotY, 0);
@@ -1034,6 +984,8 @@ export class MetroRunnerEngine implements RunnerEngine {
     const boardChanged = profile.selectedHoverboard !== this.currentBoardId;
     const qualityChanged = profile.quality !== this.currentQuality;
     this.profile = profile;
+    this.sound.setMuted(profile.soundMuted);
+    this.sound.setAnnouncerEnabled(profile.announcerEnabled);
 
     if (charChanged || boardChanged) {
       this.currentCharId = profile.selectedCharacter;
@@ -1066,6 +1018,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.runnerRig.root.position.set(0, 0, 0);
     this.runnerRig.root.rotation.set(0, Math.PI, 0); // Facing the lobby camera!
     this.runnerRig.root.scale.set(1, 1, 1);
+    this.runnerRig.bodyGroup.visible = true;
     this.runnerRig.hoverboardMount.visible = false;
     this.runnerRig.droneMount.visible = false;
     this.runnerRig.sneakersLeft.visible = false;
@@ -1074,6 +1027,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     // Inspector & Bengaluru street dog patrolling visibly to the right of the runner!
     this.chaserRig.root.visible = true;
     this.chaserRig.root.position.set(2.4, 0, -2.5);
+    this.chaserRig.dogGroup.position.x = 1.05;
     this.chaserRig.root.rotation.set(0, Math.PI - 0.35, 0);
 
     this.lobbyTrainMesh.visible = true;
@@ -1095,9 +1049,14 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.lobbyTrainMesh.visible = false;
 
     this.mode = 'playing';
+    this.clock.reset();
+    this.lastFrameMs = performance.now();
+    this.sound.cancelSpeech();
     this.player = createInitialPlayerKinematics();
     this.score = 0;
     this.distance = 0;
+    this.previousDistance = 0;
+    this.lastSceneryDistance = 0;
     this.runTokens = 0;
     this.stationsPassed = 0;
     this.kaapiUsed = 0;
@@ -1195,6 +1154,7 @@ export class MetroRunnerEngine implements RunnerEngine {
   public pause(): void {
     if (this.mode !== 'playing') return;
     this.mode = 'paused';
+    this.sound.cancelSpeech();
     this.sound.stopMusic();
     this.emitHud();
   }
@@ -1203,7 +1163,6 @@ export class MetroRunnerEngine implements RunnerEngine {
     if (this.mode !== 'paused') return;
     this.mode = 'playing';
     this.lastFrameMs = performance.now();
-    this.accumulator = 0;
     this.sound.startMusic();
     this.emitHud();
   }
@@ -1443,7 +1402,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     }
 
     // 5. Station & Underground Tunnel Portal pacing
-    const predictedDist = this.distance + Math.abs(anchorZ);
+    const predictedDist = this.distance + Math.abs(anchorZ) * METRES_PER_UNIT;
     if (predictedDist >= this.nextStationDistance) {
       const list = this.spawnedZone === 'elevated' ? ELEVATED_STATIONS : UNDERGROUND_STATIONS;
       const idx = this.spawnedZone === 'elevated' ? this.elevatedIdx++ : this.undergroundIdx++;
@@ -1578,7 +1537,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       if (this.hoverboardTimer === 0) {
         this.runnerRig.hoverboardMount.visible = false;
         this.player.activeBoardPerk = null;
-        this.hoverboardCooldown = HOVERBOARD_COOLDOWN;
+        this.hoverboardCooldown = getBoardCooldown(this.profile);
       }
     } else if (this.hoverboardCooldown > 0) {
       this.hoverboardCooldown = Math.max(0, this.hoverboardCooldown - dt);
@@ -1599,13 +1558,15 @@ export class MetroRunnerEngine implements RunnerEngine {
     // Speed & Distance progression
     const speed = getRunSpeed(this.distance, this.kaapiTimer > 0, this.headstartActive);
     const forwardStep = speed * dt;
-    this.distance += forwardStep * 0.45;
+    this.previousDistance = this.distance;
+    this.distance += forwardStep * METRES_PER_UNIT;
     const baseMult = getEffectiveMultiplier(this.profile);
     const effectiveMult = this.multiplierTimer > 0 ? baseMult * 2 : baseMult;
-    this.score += forwardStep * 0.45 * effectiveMult * (this.kaapiTimer > 0 || this.headstartActive ? 1.5 : 1);
+    this.score += forwardStep * METRES_PER_UNIT * effectiveMult * (this.kaapiTimer > 0 || this.headstartActive ? 1.5 : 1);
 
     // Dynamic weather cycling
-    const targetWeather = this.weatherOverride ?? getWeatherForDistance(this.distance, this.zone);
+    const targetWeather = this.zone === 'underground' ? 'sunny'
+      : this.weatherOverride ?? getWeatherForDistance(this.distance, this.zone);
     if (targetWeather !== this.weather) {
       this.weather = targetWeather;
       if (this.zone === 'elevated') {
@@ -1640,7 +1601,7 @@ export class MetroRunnerEngine implements RunnerEngine {
         continue;
       }
 
-      if (h.kind.startsWith('train')) {
+      if (h.kind.startsWith('train') && h.zStart >= -1 && h.zEnd <= 1) {
         this.supportsScratch.push({
           lane: h.lane,
           zStart: h.zStart - (h.rampLength ?? 0),
@@ -1823,7 +1784,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       } else if (outcome === 'shield_break') {
         // Subway Surfers Hoverboard Crash Shield: 25m shockwave blast clears nearby hazards + 1.25s i-frames!
         this.hoverboardTimer = 0;
-        this.hoverboardCooldown = HOVERBOARD_COOLDOWN;
+        this.hoverboardCooldown = getBoardCooldown(this.profile);
         this.runnerRig.hoverboardMount.visible = false;
         this.player.activeBoardPerk = null;
         this.invincibilityTimer = 1.25;
@@ -1837,11 +1798,7 @@ export class MetroRunnerEngine implements RunnerEngine {
         break;
       } else if (outcome === 'stumble') {
         // Side-bump stumble: push back toward safe lane, Inspector & street dog surge right behind for 8s!
-        this.player.lane = this.player.lastSafeLane;
-        this.player.laneFromX = this.player.x;
-        this.player.laneTargetX = LANE_POSITIONS[this.player.lane];
-        this.player.laneTransitionElapsed = 0;
-        this.player.laneTransitionDuration = 0.12;
+        bounceFromHazard(this.player, h.lane);
         this.chaserTimer = STUMBLE_CHASE_WINDOW;
         this.invincibilityTimer = 0.65;
         this.shakeTime = 0.24;
@@ -1863,7 +1820,6 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.chaserZ += (targetChaserZ - this.chaserZ) * (1 - Math.exp(-5.5 * dt));
 
     // Scroll static instanced environment & VFX
-    this.updateStaticScenery(forwardStep);
     this.pools.updateSparks(dt, forwardStep);
     this.pools.updateShockwave(dt);
     const ribbonActive =
@@ -1928,6 +1884,15 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.updateSkyAndLightingForWeather(Math.min(1, frameDt * 2.6));
     this.pools.updateRain(frameDt, this.rainIntensity, this.player.x, this.zone === 'underground');
 
+    // Update hundreds of instance matrices once per display frame, at the
+    // same interpolated position as the trains, even on 90/144 Hz screens.
+    if (this.mode !== 'title') {
+      const distance = lerpNumber(this.previousDistance, this.distance, alpha);
+      const delta = distance - this.lastSceneryDistance;
+      if (delta > 0) this.updateStaticScenery(delta / METRES_PER_UNIT);
+      this.lastSceneryDistance = distance;
+    }
+
     // Sync interpolated hazard transforms
     for (let i = 0; i < this.hazards.length; i++) {
       const h = this.hazards[i];
@@ -1988,6 +1953,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     // Animate Inspector & street dog idling visibly on the viaduct beside the hero
     this.chaserRig.root.visible = true;
     this.chaserRig.root.position.set(2.4, 0, -2.5);
+    this.chaserRig.dogGroup.position.x = 1.05;
     this.chaserRig.root.rotation.set(0, Math.PI - 0.35 + Math.sin(t * 1.2) * 0.1, 0);
     this.chaserRig.dogTail.rotation.z = Math.sin(t * 12) * 0.42;
     this.chaserRig.dogGroup.position.y = Math.abs(Math.sin(t * 4.5)) * 0.06;
@@ -1999,7 +1965,8 @@ export class MetroRunnerEngine implements RunnerEngine {
       this.framing.lobbyY,
       Math.cos(angle) * this.framing.lobbyRadius,
     );
-    _camLook.set(-0.35, this.framing.lobbyLookY, -2.4);
+    const dockOffset = this.camera.aspect > 1 && this.container.clientHeight <= 750 ? 0.55 : 0;
+    _camLook.set(-0.35, this.framing.lobbyLookY - dockOffset, -2.4);
     this.camera.lookAt(_camLook);
 
     const targetFov = this.framing.fov;
@@ -2132,10 +2099,12 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.chaserRig.root.visible = visible;
     if (!visible) return;
 
-    const targetX = playerX * 0.88;
+    // Leave the centre of the player's silhouette clear between the two pursuers.
+    const targetX = playerX * 0.88 - 0.95;
+    this.chaserRig.dogGroup.position.x = 1.9;
     const currX = this.chaserRig.root.position.x;
     this.chaserRig.root.position.set(
-      currX + (targetX - currX) * Math.min(1, dt * 8.5),
+      currX + (targetX - currX) * (1 - Math.exp(-8.5 * dt)),
       0,
       this.mode === 'gameover' ? 1.55 : chaserZ,
     );
@@ -2184,7 +2153,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       this.framing.chaseY + playerY * 0.58 + droneBoost + shakeY,
       this.framing.chaseZ + boostPull,
     );
-    _chaseLookPos.set(playerX * 0.38, 1.8 + playerY * 0.48 + droneBoost * 0.4, -14.5);
+    _chaseLookPos.set(playerX * 0.38, 0.65 + playerY * 0.48 + droneBoost * 0.4, -14.5);
 
     if (ease < 1) {
       _lobbyCamPos.set(0.85, this.framing.lobbyY, this.framing.lobbyRadius);
@@ -2278,7 +2247,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       hoverboardCooldownRatio:
         this.hoverboardTimer > 0
           ? this.hoverboardTimer / Math.max(0.1, this.hoverboardDuration)
-          : 1 - this.hoverboardCooldown / HOVERBOARD_COOLDOWN,
+          : 1 - this.hoverboardCooldown / getBoardCooldown(this.profile),
       headstartRemaining,
       headstartActive: this.headstartActive,
       kaapiActive: this.kaapiTimer > 0,
@@ -2308,7 +2277,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       hoverboardCooldownRatio:
         this.hoverboardTimer > 0
           ? this.hoverboardTimer / Math.max(0.1, this.hoverboardDuration)
-          : 1 - this.hoverboardCooldown / HOVERBOARD_COOLDOWN,
+          : 1 - this.hoverboardCooldown / getBoardCooldown(this.profile),
       hoverboardActive: this.hoverboardTimer > 0,
       kaapiActive: this.kaapiTimer > 0,
       headstartActive: this.headstartActive,
@@ -2325,15 +2294,15 @@ export class MetroRunnerEngine implements RunnerEngine {
   private updateAdaptiveResolution(frameDt: number): void {
     if (frameDt <= 0.0005) return;
     const instantFps = Math.min(240, 1 / frameDt);
-    this.fpsSamples[this.fpsSampleIdx] = instantFps;
+    this.fpsSamples[this.fpsSampleIdx] = 1 / instantFps;
     this.fpsSampleIdx = (this.fpsSampleIdx + 1) % this.fpsSamples.length;
     if (this.fpsSampleCount < this.fpsSamples.length) this.fpsSampleCount++;
 
     let sum = 0;
     for (let i = 0; i < this.fpsSampleCount; i++) sum += this.fpsSamples[i];
-    this.currentFps = sum / Math.max(1, this.fpsSampleCount);
+    this.currentFps = this.fpsSampleCount / sum;
 
-    if (this.isSoftwareGl || this.mode !== 'playing') return;
+    if (this.mode !== 'playing') return;
     if (this.adaptiveCooldown > 0) {
       this.adaptiveCooldown -= frameDt;
       return;
@@ -2348,6 +2317,10 @@ export class MetroRunnerEngine implements RunnerEngine {
   private loop = (nowMs: number): void => {
     if (this.disposed) return;
 
+    if (this.mode === 'paused' || this.renderer.getContext().isContextLost()) {
+      this.rafId = requestAnimationFrame(this.loop);
+      return;
+    }
     const rawDt = Math.max(0, (nowMs - this.lastFrameMs) / 1000);
     this.lastFrameMs = nowMs;
     const frameDt = Math.min(rawDt, MAX_FRAME_DT);
@@ -2371,18 +2344,7 @@ export class MetroRunnerEngine implements RunnerEngine {
     // Clamped fixed-timestep accumulator (120Hz physics) for zero-judder 60–144Hz monitors!
     let alpha = 1;
     if (this.mode === 'playing') {
-      this.accumulator += frameDt;
-      let steps = 0;
-      while (this.accumulator >= FIXED_DT && steps < 6) {
-        this.stepFixedSimulation(FIXED_DT);
-        this.accumulator -= FIXED_DT;
-        steps++;
-        if (this.mode !== 'playing') {
-          this.accumulator = 0;
-          break;
-        }
-      }
-      alpha = Math.min(1, this.accumulator / FIXED_DT);
+      alpha = this.clock.advance(frameDt, this.advanceRun);
     } else if (this.mode === 'gameover') {
       this.pools.updateSparks(frameDt, 0);
       this.pools.updateShockwave(frameDt);
@@ -2403,12 +2365,7 @@ export class MetroRunnerEngine implements RunnerEngine {
       this.hudSyncTimer = 0;
       this.emitHud();
     }
-
-    if (this.isSoftwareGl) {
-      this.rafId = window.setTimeout(() => this.loop(performance.now()), 120) as unknown as number;
-    } else {
-      this.rafId = requestAnimationFrame(this.loop);
-    }
+    this.rafId = requestAnimationFrame(this.loop);
   };
 
   private handleResize(): void {
@@ -2421,16 +2378,13 @@ export class MetroRunnerEngine implements RunnerEngine {
     this.currentFov = this.framing.fov;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
+    if (this.mode === 'paused') this.renderer.render(this.scene, this.camera);
   }
 
   public dispose(): void {
     this.disposed = true;
     if (this.rafId !== null) {
-      if (this.isSoftwareGl) {
-        window.clearTimeout(this.rafId);
-      } else {
-        cancelAnimationFrame(this.rafId);
-      }
+      cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
     window.removeEventListener('resize', this.boundOnResize);

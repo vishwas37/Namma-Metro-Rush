@@ -282,7 +282,7 @@
       <tr>
         <td align="center">Crisp golden-blue skies &amp; taut, responsive lane snaps</td>
         <td align="center">Cool overcast slate, falling rain streaks &amp; softened traction</td>
-        <td align="center">Stormy twilight, dense rain &amp; spring-damped wet hydroplane drift</td>
+        <td align="center">Stormy twilight, dense rain &amp; controlled wet-rail drift</td>
       </tr>
     </tbody>
   </table>
@@ -347,7 +347,7 @@
   <pre><code>src/
 ├── core/
 │   ├── catalog.ts              # 11 bilingual stations, characters, hoverboards, upgrades, billboards &amp; missions
-│   ├── simulation.ts           # Deterministic kinematics, coyote time, input buffer, monsoon spring physics &amp; framing
+│   ├── simulation.ts           # Deterministic kinematics, coyote time, input buffer, monsoon drift &amp; framing
 │   ├── simulation.test.ts      # Automated unit tests for physics, collisions &amp; swipe classification
 │   ├── voiceOver.ts            # Kannada / Kanglish Web Speech API voice-over phrase bank &amp; voice picker
 │   └── voiceOver.test.ts       # Automated unit tests for voice selection &amp; phrase rotation
@@ -387,6 +387,7 @@
     <li><code>?weather=sunny</code> — Lock bright golden Bengaluru skies</li>
     <li><code>?weather=light_rain</code> — Preview light drizzle &amp; cool overcast atmosphere</li>
     <li><code>?weather=heavy_monsoon</code> — Jump straight into Heavy Monsoon storms &amp; slippery hydroplane physics</li>
+    <li><code>?renderer=3d</code> — Try WebGL2 even on a software renderer. Software rasterizers default to Canvas for smoother play.</li>
     <li><code>?renderer=2d</code> — Force the bespoke 2.5D <code>Canvas2DRunnerEngine</code> fallback</li>
   </ul>
 </details>
@@ -396,10 +397,10 @@
 
 <h2 id="quick-start">✦ Quick Start</h2>
 
-<p>Run <strong>Namma Metro Rush</strong> locally in under 30 seconds:</p>
+<p>Run <strong>Namma Metro Rush</strong> locally with Node.js 22.12+ and npm.</p>
 
 <pre><code># 1. Clone the repository
-git clone https://github.com/vishwassrinivas7/Namma-Metro-Rush.git
+git clone https://github.com/vishwas37/Namma-Metro-Rush.git
 cd Namma-Metro-Rush
 
 # 2. Install dependencies
@@ -428,6 +429,10 @@ npm run dev</code></pre>
       <tr>
         <td><code>npm run preview</code></td>
         <td>Previews the compiled production build locally</td>
+      </tr>
+      <tr>
+        <td><code>npm test</code></td>
+        <td>Checks physics, collisions, chunk generation and announcements</td>
       </tr>
       <tr>
         <td><code>npm run lint</code></td>
