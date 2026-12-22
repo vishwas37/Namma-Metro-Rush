@@ -38,7 +38,7 @@ export function PauseModal({
 }: PauseModalProps) {
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#1A1423]/78 p-4 safe-area-pad">
-      <div className="w-full max-w-sm rounded-2xl bg-[#211830] border-4 border-[#1A1423] shadow-[0_8px_0_#0E0A16] p-5 text-white">
+      <div role="dialog" aria-modal="true" aria-label="Paused" className="pause-panel panel-enter w-full max-w-sm max-h-[88dvh] overflow-y-auto rounded-2xl bg-[#211830] border-4 border-[#1A1423] shadow-[0_8px_0_#0E0A16] p-5 text-white">
         <div className="text-center mb-4">
           <div className="text-xs font-bold tracking-widest text-[#FFD60A] uppercase">
             NAMMA METRO HALT
@@ -152,7 +152,7 @@ export function GameOverModal({
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#1A1423]/82 p-4 safe-area-pad">
-      <div className="w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-[#211830] border-4 border-[#1A1423] shadow-[0_10px_0_#0E0A16] p-5 text-white">
+      <div role="dialog" aria-modal="true" aria-label="Run summary" className="panel-enter w-full max-w-md max-h-[88dvh] overflow-y-auto rounded-2xl bg-[#211830] border-4 border-[#1A1423] shadow-[0_10px_0_#0E0A16] p-5 text-white">
         {/* Quip Header */}
         <div className="text-center mb-4">
           {isNewRecord && (

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  FIXED_DT,
+  SimulationClock,
+  bounceFromHazard,
+  getBoardCooldown,
   LANE_POSITIONS,
   TRACK_TILE_WORLD_LENGTH,
   TRAIN_ROOF_Y,
@@ -235,4 +239,113 @@ test('entering MG Road never announces MG Road as next station and track UV scro
   // Track UV scroll delta matches 1 full repeat per TRACK_TILE_WORLD_LENGTH (20m)
   assert.equal(computeTrackUvOffsetDelta(TRACK_TILE_WORLD_LENGTH), 1);
   assert.ok(Math.abs(computeTrackUvOffsetDelta(1) - 0.05) < 1e-9);
+});
+
+test('jump and two rapid lane commands survive a single render frame', () => {
+  const p = createInitialPlayerKinematics();
+  queuePlayerAction(p, 'left');
+  for (let i = 0; i < 20; i++) stepPlayerPhysics(p, FIXED_DT, []);
+  queuePlayerAction(p, 'right');
+  queuePlayerAction(p, 'jump');
+  queuePlayerAction(p, 'right');
+  const first = stepPlayerPhysics(p, FIXED_DT, []);
+  assert.equal(first.jumped, true);
+  assert.equal(first.switchedLane, 1);
+  for (let i = 0; i < 35; i++) stepPlayerPhysics(p, FIXED_DT, []);
+  assert.equal(p.x, LANE_POSITIONS[2]);
+  assert.ok(p.y > 2.5);
+});
+
+test('one airborne roll produces one slam and one landing roll while changing lanes', () => {
+  const p = createInitialPlayerKinematics();
+  queuePlayerAction(p, 'jump');
+  for (let i = 0; i < 40; i++) stepPlayerPhysics(p, FIXED_DT, []);
+  queuePlayerAction(p, 'roll');
+  let slams = 0;
+  let rolls = 0;
+  for (let i = 0; i < 25; i++) {
+    if (i === 1) queuePlayerAction(p, 'left');
+    const step = stepPlayerPhysics(p, FIXED_DT, []);
+    if (step.slammed) slams++;
+    if (step.rolled) {
+      assert.ok(step.landed);
+      rolls++;
+    }
+  }
+  assert.deepEqual([slams, rolls, p.rolling, p.lane], [1, 1, true, 0]);
+});
+
+test('monsoon lane glide stays continuous through takeoff and a weather change', () => {
+  const p = createInitialPlayerKinematics();
+  queuePlayerAction(p, 'right');
+  for (let i = 0; i < 36; i++) {
+    if (i === 10) queuePlayerAction(p, 'jump');
+    stepPlayerPhysics(p, FIXED_DT, [], i < 14 ? 'heavy_monsoon' : 'sunny');
+    assert.ok(Math.abs(p.x - p.prevX) < 0.3);
+    assert.ok(p.x >= 0 && p.x <= LANE_POSITIONS[2] + 0.15);
+  }
+  assert.equal(p.x, LANE_POSITIONS[2]);
+});
+
+test('late dodge and queued inputs cannot bounce the player back into the train', () => {
+  const p = createInitialPlayerKinematics();
+  queuePlayerAction(p, 'right');
+  for (let i = 0; i < 8; i++) stepPlayerPhysics(p, FIXED_DT, []);
+  queuePlayerAction(p, 'left');
+  bounceFromHazard(p, 1);
+  for (let i = 0; i < 20; i++) stepPlayerPhysics(p, FIXED_DT, []);
+  assert.equal(p.x, LANE_POSITIONS[2]);
+});
+
+test('fast-fall lands on a crossed roof without teleporting from below', () => {
+  const roof = [{ lane: 1, zStart: 2, zEnd: -12, topY: TRAIN_ROOF_Y }];
+  const p = createInitialPlayerKinematics();
+  p.y = TRAIN_ROOF_Y + 0.1;
+  p.grounded = false;
+  queuePlayerAction(p, 'roll');
+  assert.ok(stepPlayerPhysics(p, 0.04, roof).landed);
+  assert.equal(p.y, TRAIN_ROOF_Y);
+  assert.equal(resolveSupportHeight(0, TRAIN_ROOF_Y - 0.75, roof), 0);
+});
+
+test('the same inputs at 30, 60, 90, 120 and 144 Hz give identical physics', () => {
+  function replay(hz: number) {
+    const clock = new SimulationClock();
+    const p = createInitialPlayerKinematics();
+    let ticks = 0;
+    for (let frame = 0; frame < hz; frame++) {
+      clock.advance(1 / hz, dt => {
+        if (ticks === 0) queuePlayerAction(p, 'right');
+        if (ticks === 50) queuePlayerAction(p, 'jump');
+        if (ticks === 110) queuePlayerAction(p, 'left');
+        stepPlayerPhysics(p, dt, []);
+        ticks++;
+        return true;
+      });
+    }
+    assert.equal(ticks, 120);
+    return p;
+  }
+  const reference = replay(120);
+  for (const hz of [30, 60, 90, 144]) assert.deepEqual(replay(hz), reference);
+});
+
+test('clock limits catch-up, stops at a crash and drops residual time on restart', () => {
+  const clock = new SimulationClock();
+  let ticks = 0;
+  clock.advance(5, () => { ticks++; return true; });
+  assert.equal(ticks, 12);
+  assert.equal(clock.advance(0.06, () => { ticks++; return false; }), 1);
+  assert.equal(ticks, 13);
+  clock.advance(FIXED_DT * 0.7, () => true);
+  clock.reset();
+  assert.equal(clock.advance(FIXED_DT / 2, () => assert.fail('stale time')), 0.5);
+});
+
+test('upgrading the board reduces recharge time in the shared cooldown model', () => {
+  const profile = createDefaultProfile();
+  const initial = getBoardCooldown(profile);
+  profile.upgrades.hoverboard = 5;
+  assert.ok(getBoardCooldown(profile) < initial);
+  assert.ok(getBoardCooldown(profile) >= 6);
 });

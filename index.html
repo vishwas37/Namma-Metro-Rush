@@ -16,15 +16,18 @@
     <meta property="og:description" content="Sprint across Namma Metro trains, dodge BBMP barricades, sip Filter Kaapi boosts, and surf on a Turbo Auto-Rickshaw hoverboard!" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Noto+Sans+Kannada:wght@600;700;800&family=Titan+One&display=swap"
-      rel="stylesheet"
-    />
+    <link rel="manifest" href="./app.webmanifest" />
+    <link rel="icon" type="image/png" href="./metro-192.png" />
+    <link rel="apple-touch-icon" href="./metro-192.png" />
+    <meta name="apple-mobile-web-app-title" content="Namma Runner" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div role="status" style="position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:1rem;background:#1a1423;color:#ffd60a;font:700 1rem system-ui">
+        <img src="./metro-192.png" alt="" width="88" height="88" style="border-radius:24px" />
+        Loading Namma Runner…
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

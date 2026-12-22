@@ -70,7 +70,8 @@ export function ShopSheet({
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-xl max-h-[85dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#211830] border-t-4 sm:border-4 border-[#1A1423] shadow-[0_-6px_28px_rgba(0,0,0,0.55)] text-white safe-bottom-sheet"
+        role="dialog" aria-modal="true" aria-label="Namma Metro Depot"
+        className="panel-enter w-full sm:max-w-xl max-h-[85dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#211830] border-t-4 sm:border-4 border-[#1A1423] shadow-[0_-6px_28px_rgba(0,0,0,0.55)] text-white safe-bottom-sheet"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Mobile grab handle */}
@@ -99,7 +100,7 @@ export function ShopSheet({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close Shop"
+              autoFocus aria-label="Close Shop"
               className="min-w-[44px] min-h-[44px] rounded-xl bg-[#1A1423] hover:bg-[#312349] text-white border-2 border-white/20 flex items-center justify-center cursor-pointer"
             >
               <X className="w-5 h-5" />
@@ -108,15 +109,16 @@ export function ShopSheet({
         </div>
 
         {/* Tab Bar */}
-        <div className="grid grid-cols-4 gap-1.5 px-4 sm:px-5 py-2.5 bg-[#191224]">
+        <div className="grid grid-cols-4 gap-1 sm:gap-1.5 px-2 sm:px-5 py-2.5 bg-[#191224]">
           {tabs.map((t) => {
             const active = tab === t.id;
             return (
               <button
                 key={t.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onChangeTab(t.id)}
-                className={`min-h-[42px] px-2 rounded-xl font-display text-xs sm:text-sm tracking-wide border-2 transition-colors cursor-pointer ${
+                className={`min-h-[44px] px-0.5 rounded-xl font-display text-[clamp(9px,2.8vw,12px)] sm:text-sm tracking-wide border-2 transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#7B2CBF] text-white border-[#FFD60A] shadow-[0_2px_0_#1A1423]'
                     : 'bg-[#261C38] text-white/75 border-transparent hover:text-white'
@@ -130,7 +132,8 @@ export function ShopSheet({
 
         {/* Scrollable Content Area — touch-action: pan-y ensures buttery mobile scrolling */}
         <div
-          className="flex-1 overflow-y-auto px-4 sm:px-5 py-3 space-y-2.5"
+          key={tab}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 sm:px-5 py-3 space-y-2.5"
           style={{ touchAction: 'pan-y' }}
         >
           {tab === 'characters' &&
@@ -156,7 +159,7 @@ export function ShopSheet({
                       {char.shortName.slice(0, 1)}
                     </div>
                     <div className="min-w-0">
-                      <div className="font-display text-sm sm:text-base text-white truncate">
+                      <div className="font-display text-sm sm:text-base text-white leading-snug break-words">
                         {char.name}
                       </div>
                       <div className="text-xs text-white/70 leading-snug">
@@ -221,7 +224,7 @@ export function ShopSheet({
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-display text-sm sm:text-base text-white truncate">
+                        <span className="font-display text-sm sm:text-base text-white leading-snug break-words">
                           {board.name}
                         </span>
                         <span
@@ -290,7 +293,7 @@ export function ShopSheet({
                       {upgradeIcon(up.key)}
                     </div>
                     <div className="min-w-0">
-                      <div className="font-display text-sm sm:text-base text-white truncate">
+                      <div className="font-display text-sm sm:text-base text-white leading-snug break-words">
                         {up.name}
                       </div>
                       <div className="text-xs text-white/70 leading-snug">

@@ -35,7 +35,33 @@ export const HEADSTART_DISTANCE = 250;
 export const ZONE_DISTANCE_INTERVAL = 720;
 export const WEATHER_CYCLE_DISTANCE = 200;
 export const FIXED_DT = 1 / 120;
-export const MAX_FRAME_DT = 0.05;
+export const MAX_FRAME_DT = 0.1;
+export const METRES_PER_UNIT = 0.45;
+
+export function getBoardCooldown(profile: PlayerProfile) {
+  return Math.max(6, HOVERBOARD_COOLDOWN - ((profile.upgrades.hoverboard ?? 1) - 1) * 1.4);
+}
+
+/** Bound catch-up after a stall and keep fractional steps for the next render. */
+export class SimulationClock {
+  private remainder = 0;
+
+  reset() {
+    this.remainder = 0;
+  }
+
+  advance(seconds: number, step: (dt: number) => boolean): number {
+    this.remainder += Math.max(0, Math.min(seconds, MAX_FRAME_DT));
+    while (this.remainder + 1e-10 >= FIXED_DT) {
+      this.remainder = Math.max(0, this.remainder - FIXED_DT);
+      if (!step(FIXED_DT)) {
+        this.reset();
+        return 1;
+      }
+    }
+    return this.remainder / FIXED_DT;
+  }
+}
 
 export type RunnerAction = 'none' | 'left' | 'right' | 'jump' | 'roll';
 
@@ -115,7 +141,6 @@ export interface SupportBox {
 
 export interface PlayerKinematics {
   lane: number;
-  lastSafeLane: number;
   x: number;
   prevX: number;
   vx: number;
@@ -126,7 +151,10 @@ export interface PlayerKinematics {
   coyoteTimer: number;
   rolling: boolean;
   rollTimer: number;
-  bufferedAction: RunnerAction;
+  bufferedAction: 'none' | 'jump' | 'roll';
+  rollOnLanding: boolean;
+  laneQueue: number[];
+  laneOvershoot: number;
   bufferTimer: number;
   scaleX: number;
   scaleY: number;
@@ -145,7 +173,6 @@ export interface PlayerKinematics {
 export function createInitialPlayerKinematics(): PlayerKinematics {
   return {
     lane: 1,
-    lastSafeLane: 1,
     x: 0,
     prevX: 0,
     vx: 0,
@@ -157,6 +184,9 @@ export function createInitialPlayerKinematics(): PlayerKinematics {
     rolling: false,
     rollTimer: 0,
     bufferedAction: 'none',
+    rollOnLanding: false,
+    laneQueue: [],
+    laneOvershoot: 0,
     bufferTimer: 0,
     scaleX: 1,
     scaleY: 1,
@@ -175,6 +205,11 @@ export function createInitialPlayerKinematics(): PlayerKinematics {
 
 export function queuePlayerAction(state: PlayerKinematics, action: RunnerAction): void {
   if (action === 'none') return;
+  // Horizontal and vertical commands can arrive together between physics ticks.
+  if (action === 'left' || action === 'right') {
+    if (state.laneQueue.length < 2) state.laneQueue.push(action === 'left' ? -1 : 1);
+    return;
+  }
   state.bufferedAction = action;
   state.bufferTimer = INPUT_BUFFER_TIME;
 }
@@ -187,7 +222,7 @@ export function resolveSupportHeight(
   forgivingRoofSnap = false,
 ): number {
   let highest = 0;
-  const snapTolerance = forgivingRoofSnap ? 1.18 : 0.82;
+  const snapTolerance = forgivingRoofSnap ? 0.5 : 0.45;
   for (let i = 0; i < supports.length; i++) {
     const s = supports[i];
     const laneCenter = LANE_POSITIONS[s.lane];
@@ -226,46 +261,36 @@ export interface PhysicsStepEvents {
   switchedLane: number;
 }
 
-export interface WeatherPhysicsProfile {
-  slippery: boolean;
-  laneDuration: number;
-  springStiffness: number;
-  springDamping: number;
-  slideImpulse: number;
+const traction = {
+  sunny: { slippery: false, laneDuration: 0.13 },
+  light_rain: { slippery: false, laneDuration: 0.145 },
+  heavy_monsoon: { slippery: true, laneDuration: 0.22 },
+} as const;
+
+export function getWeatherPhysicsProfile(weather: WeatherMode) {
+  return traction[weather];
 }
 
-export function getWeatherPhysicsProfile(weather: WeatherMode): WeatherPhysicsProfile {
-  if (weather === 'heavy_monsoon') {
-    return {
-      slippery: true,
-      laneDuration: 0.145,
-      springStiffness: 78,
-      springDamping: 10.6,
-      slideImpulse: 2.2,
-    };
-  }
-  if (weather === 'light_rain') {
-    return {
-      slippery: false,
-      laneDuration: 0.125,
-      springStiffness: 0,
-      springDamping: 0,
-      slideImpulse: 0,
-    };
-  }
-  return {
-    slippery: false,
-    laneDuration: 0.115,
-    springStiffness: 0,
-    springDamping: 0,
-    slideImpulse: 0,
-  };
+function beginLaneChange(state: PlayerKinematics, lane: number, duration: number, wet: boolean) {
+  state.lane = lane;
+  state.laneFromX = state.x;
+  state.laneTargetX = LANE_POSITIONS[lane];
+  state.laneTransitionElapsed = 0;
+  state.laneTransitionDuration = duration;
+  state.laneOvershoot = wet ? 0.14 * Math.sign(state.laneTargetX - state.x) : 0;
 }
 
-/** Smooth cubic-out ease with crisp Subway Surfers snap */
-function easeOutCubic(t: number): number {
-  const inv = 1 - t;
-  return 1 - inv * inv * inv;
+export function bounceFromHazard(state: PlayerKinematics, lane: number) {
+  // A late dodge may already point away from the impact. Never send it back into the train.
+  const direction = state.x < LANE_POSITIONS[lane] ? -1 : 1;
+  const safeLane = Math.max(0, Math.min(2, lane + direction));
+  state.laneQueue.length = 0;
+  state.laneChangeCooldown = 0.075;
+  beginLaneChange(state, safeLane, 0.12, false);
+}
+
+function smoothStep(t: number) {
+  return t * t * (3 - 2 * t);
 }
 
 export function stepPlayerPhysics(
@@ -283,7 +308,7 @@ export function stepPlayerPhysics(
     switchedLane: 0,
   };
 
-  const clampedDt = Math.min(dt, MAX_FRAME_DT);
+  const clampedDt = Math.max(0, Math.min(dt, 0.05));
   state.prevX = state.x;
   state.prevY = state.y;
 
@@ -301,73 +326,36 @@ export function stepPlayerPhysics(
     state.laneChangeCooldown = Math.max(0, state.laneChangeCooldown - clampedDt);
   }
 
-  if (Math.abs(state.x - LANE_POSITIONS[state.lane]) < 0.35) {
-    state.lastSafeLane = state.lane;
+  if (state.laneQueue.length && state.laneChangeCooldown <= 0) {
+    const direction = state.laneQueue.shift()!;
+    const lane = state.lane + direction;
+    if (lane >= 0 && lane < LANE_POSITIONS.length) {
+      const wet = weatherPhys.slippery && state.grounded && !state.droneActive && !zapSideways;
+      state.laneChangeCooldown = zapSideways ? 0.04 : wet ? 0.11 : 0.09;
+      beginLaneChange(state, lane, zapSideways ? 0.04 : weatherPhys.laneDuration, wet);
+      events.switchedLane = direction;
+    }
   }
 
-  // Full mid-air & ground snappy lane switching (allows rapid corner-cutting and double-swipes across all 3 lanes)
-  if (state.bufferedAction === 'left' && state.laneChangeCooldown <= 0) {
-    if (state.lane > 0) {
-      state.lastSafeLane = state.lane;
-      state.lane -= 1;
-      state.laneChangeCooldown = zapSideways ? 0.04 : weatherPhys.slippery ? 0.1 : 0.075;
-      state.laneFromX = state.x;
-      state.laneTargetX = LANE_POSITIONS[state.lane];
-      state.laneTransitionElapsed = 0;
-      state.laneTransitionDuration = zapSideways ? 0.04 : weatherPhys.laneDuration;
-      if (weatherPhys.slippery && state.grounded && !state.droneActive && !zapSideways) {
-        state.vx -= weatherPhys.slideImpulse;
-      }
-      events.switchedLane = -1;
-    }
-    state.bufferedAction = 'none';
-    state.bufferTimer = 0;
-  } else if (state.bufferedAction === 'right' && state.laneChangeCooldown <= 0) {
-    if (state.lane < 2) {
-      state.lastSafeLane = state.lane;
-      state.lane += 1;
-      state.laneChangeCooldown = zapSideways ? 0.04 : weatherPhys.slippery ? 0.1 : 0.075;
-      state.laneFromX = state.x;
-      state.laneTargetX = LANE_POSITIONS[state.lane];
-      state.laneTransitionElapsed = 0;
-      state.laneTransitionDuration = zapSideways ? 0.04 : weatherPhys.laneDuration;
-      if (weatherPhys.slippery && state.grounded && !state.droneActive && !zapSideways) {
-        state.vx += weatherPhys.slideImpulse;
-      }
-      events.switchedLane = 1;
-    }
-    state.bufferedAction = 'none';
-    state.bufferTimer = 0;
+  // Keep the curve chosen at takeoff through jumps and weather changes. Wet rails
+  // add a short, bounded glide past the lane centre before easing back.
+  if (state.laneTransitionElapsed < state.laneTransitionDuration) {
+    state.laneTransitionElapsed = Math.min(
+      state.laneTransitionDuration, state.laneTransitionElapsed + clampedDt,
+    );
+    const t = state.laneTransitionElapsed / state.laneTransitionDuration;
+    const peak = state.laneTargetX + state.laneOvershoot;
+    const arrival = state.laneOvershoot ? 0.72 : 1;
+    state.x = t >= 1 ? state.laneTargetX
+      : t <= arrival ? lerpNumber(state.laneFromX, peak, smoothStep(t / arrival))
+      : lerpNumber(peak, state.laneTargetX, smoothStep((t - arrival) / (1 - arrival)));
   }
-
-  const targetX = LANE_POSITIONS[state.lane];
-  if (weatherPhys.slippery && state.grounded && !state.droneActive && !zapSideways) {
-    // Slightly slippery Heavy Monsoon track: wet lateral momentum & controlled drift inside viaduct bounds
-    const acc =
-      (targetX - state.x) * weatherPhys.springStiffness - state.vx * weatherPhys.springDamping;
-    state.vx += acc * clampedDt;
-    state.x = Math.max(-3.55, Math.min(3.55, state.x + state.vx * clampedDt));
-    if (Math.abs(targetX - state.x) < 0.015 && Math.abs(state.vx) < 0.08) {
-      state.x = targetX;
-      state.vx = 0;
-    }
-  } else {
-    // Snappy Subway Surfers eased lane curve (~0.115s, or 0.04s with Zap Sideways)
-    const prevX = state.x;
-    if (state.laneTransitionElapsed < state.laneTransitionDuration) {
-      state.laneTransitionElapsed = Math.min(
-        state.laneTransitionDuration,
-        state.laneTransitionElapsed + clampedDt,
-      );
-      const t = Math.min(1, state.laneTransitionElapsed / Math.max(0.001, state.laneTransitionDuration));
-      state.x = state.laneFromX + (targetX - state.laneFromX) * easeOutCubic(t);
-    } else {
-      state.x = targetX;
-    }
-    state.vx = clampedDt > 0 ? (state.x - prevX) / clampedDt : 0;
-  }
+  state.vx = clampedDt > 0 ? (state.x - state.prevX) / clampedDt : 0;
 
   if (state.droneActive) {
+    state.coyoteTimer = 0;
+    state.rollOnLanding = false;
+    state.bufferedAction = 'none';
     const flyAlpha = 1 - Math.exp(-8.5 * clampedDt);
     state.y += (DRONE_FLIGHT_Y - state.y) * flyAlpha;
     state.vy = 0;
@@ -401,6 +389,7 @@ export function stepPlayerPhysics(
       state.scaleZ = 0.8;
       state.bufferedAction = 'none';
       state.bufferTimer = 0;
+      state.rollOnLanding = false;
       events.jumped = true;
     } else if (hasDoubleJump && state.airJumpsRemaining > 0) {
       state.vy = DOUBLE_JUMP_VELOCITY;
@@ -412,6 +401,7 @@ export function stepPlayerPhysics(
       state.scaleZ = 0.82;
       state.bufferedAction = 'none';
       state.bufferTimer = 0;
+      state.rollOnLanding = false;
       events.jumped = true;
       events.doubleJumped = true;
     }
@@ -419,22 +409,22 @@ export function stepPlayerPhysics(
 
   // Roll or instant Jump-to-Roll fast-fall slam
   if (state.bufferedAction === 'roll') {
-    if (!state.grounded && state.y > 0.22) {
+    state.bufferedAction = 'none';
+    state.bufferTimer = 0;
+    if (!state.grounded) {
+      state.rollOnLanding = true;
+      state.coyoteTimer = 0;
       state.vy = FAST_FALL_VELOCITY;
       state.scaleX = 0.85;
       state.scaleY = 1.18;
       state.scaleZ = 0.85;
       events.slammed = true;
-      state.bufferedAction = 'roll';
-      state.bufferTimer = 0.26;
     } else {
       state.rolling = true;
       state.rollTimer = ROLL_DURATION;
       state.scaleX = 1.24;
       state.scaleY = 0.6;
       state.scaleZ = 1.18;
-      state.bufferedAction = 'none';
-      state.bufferTimer = 0;
       events.rolled = true;
     }
   }
@@ -452,10 +442,10 @@ export function stepPlayerPhysics(
   // Smooth Drift board perk gently slows falling descent (unless fast-fall slamming)
   const effectiveGravity =
     smoothDrift && state.vy < 0 && state.vy > FAST_FALL_VELOCITY * 0.75 ? GRAVITY * 0.52 : GRAVITY;
+  state.y += state.vy * clampedDt + 0.5 * effectiveGravity * clampedDt * clampedDt;
   state.vy += effectiveGravity * clampedDt;
-  state.y += state.vy * clampedDt;
 
-  const supportY = resolveSupportHeight(state.x, state.y, supports, 0, superJump);
+  const supportY = resolveSupportHeight(state.x, Math.max(state.prevY, state.y), supports, 0, superJump);
   if (state.y <= supportY && state.vy <= 0) {
     state.y = supportY;
     state.vy = 0;
@@ -467,11 +457,10 @@ export function stepPlayerPhysics(
       state.scaleX = hardLand ? 1.32 : 1.2;
       state.scaleY = hardLand ? 0.7 : 0.8;
       state.scaleZ = hardLand ? 1.26 : 1.18;
-      if (state.bufferedAction === 'roll') {
+      if (state.rollOnLanding) {
+        state.rollOnLanding = false;
         state.rolling = true;
         state.rollTimer = ROLL_DURATION;
-        state.bufferedAction = 'none';
-        state.bufferTimer = 0;
         events.rolled = true;
       }
     }

@@ -19,8 +19,13 @@ import {
   DRONE_FLIGHT_Y,
   HEADSTART_DISTANCE,
   HEADSTART_WINDOW,
-  HOVERBOARD_COOLDOWN,
+  getBoardCooldown,
+  bounceFromHazard,
+  METRES_PER_UNIT,
+  MAX_FRAME_DT,
+  SimulationClock,
   LANE_POSITIONS,
+  ROLL_DURATION,
   STUMBLE_CHASE_WINDOW,
   TRAIN_ROOF_Y,
   createInitialPlayerKinematics,
@@ -161,6 +166,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
   private nextZoneDist = 720;
 
   private hazards: Hazard2D[] = [];
+  private supportsScratch: SupportBox[] = [];
   private tokens: Token2D[] = [];
   private powerUps: PowerUp2D[] = [];
   private stations: Station2D[] = [];
@@ -169,6 +175,12 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
   private nextEntityId = 1;
 
   private elapsed = 0;
+  private readonly clock = new SimulationClock();
+  private readonly advanceRun = (dt: number) => {
+    this.stepSimulation(dt);
+    return this.mode === 'playing';
+  };
+  private frameDuration = 1 / 60;
   private lastTs = 0;
   private frameHandle = 0;
   private disposed = false;
@@ -250,10 +262,11 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
   }
 
   public updateProfile(profile: PlayerProfile): void {
+    const resize = this.profile.quality !== profile.quality;
     this.profile = profile;
     this.sound.setMuted(profile.soundMuted);
     this.sound.setAnnouncerEnabled(profile.announcerEnabled);
-    this.handleResize();
+    if (resize) this.handleResize();
     this.pushHud(true);
   }
 
@@ -272,6 +285,10 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     this.particles = [];
 
     this.mode = 'playing';
+    this.clock.reset();
+    this.lastTs = performance.now();
+    this.trackScroll = 0;
+    this.sound.cancelSpeech();
     this.player = createInitialPlayerKinematics();
     this.score = 0;
     this.distance = 0;
@@ -332,6 +349,9 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     this.portals = [];
     this.particles = [];
     this.mode = 'title';
+    this.hoverboardTimer = 0;
+    this.droneTimer = 0;
+    this.cameraTrauma = 0;
     this.sound.stopMusic();
     this.sound.cancelSpeech();
     this.activeStationBanner = null;
@@ -347,6 +367,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
   public pause(): void {
     if (this.mode !== 'playing') return;
     this.mode = 'paused';
+    this.sound.cancelSpeech();
     this.sound.stopMusic();
     this.pushHud(true);
   }
@@ -366,7 +387,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
 
   public activateHoverboard(): void {
     if (this.mode !== 'playing' || this.crashPending) return;
-    if (this.hoverboardTimer > 0 || this.hoverboardCooldown > 0) return;
+    if (this.hoverboardTimer > 0 || this.hoverboardCooldown > 0 || this.droneTimer > 0) return;
 
     this.hoverboardDuration = getPowerUpDuration(this.profile, 'hoverboard');
     this.hoverboardTimer = this.hoverboardDuration;
@@ -382,6 +403,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     if (this.headstartActive || this.runTime > HEADSTART_WINDOW) return;
 
     this.headstartActive = true;
+    this.chaserTimer = 0;
     this.headstartTargetDist = this.distance + HEADSTART_DISTANCE;
     this.stumbleGraceTimer = Math.max(this.stumbleGraceTimer, 5.2);
     this.sound.playHeadstart();
@@ -499,8 +521,8 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       zEnd,
       prevZStart: zStart,
       prevZEnd: zEnd,
-      height: kind === 'barrier_jump' ? 1.32 : kind === 'gantry_low' ? 3.5 : 4.2,
-      clearanceBottomY: kind === 'gantry_low' ? 1.15 : 0,
+      height: kind === 'gantry_low' ? 2.85 : 1.38,
+      clearanceBottomY: kind === 'gantry_low' ? 1.32 : 0,
       speedOffset: 0,
       active: true,
       line: 'purple',
@@ -662,6 +684,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     if (this.droneTimer > 0) {
       this.droneTimer = Math.max(0, this.droneTimer - dt);
       this.player.droneActive = this.droneTimer > 0;
+      if (!this.player.droneActive) this.stumbleGraceTimer = Math.max(this.stumbleGraceTimer, 1.15);
     } else {
       this.player.droneActive = false;
     }
@@ -673,10 +696,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     if (this.hoverboardTimer > 0) {
       this.hoverboardTimer = Math.max(0, this.hoverboardTimer - dt);
       if (this.hoverboardTimer <= 0) {
-        this.hoverboardCooldown = Math.max(
-          6,
-          HOVERBOARD_COOLDOWN - ((this.profile.upgrades.hoverboard ?? 1) - 1) * 1.4,
-        );
+        this.hoverboardCooldown = getBoardCooldown(this.profile);
       }
     } else if (this.hoverboardCooldown > 0) {
       this.hoverboardCooldown = Math.max(0, this.hoverboardCooldown - dt);
@@ -694,10 +714,10 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     const speed = getRunSpeed(this.distance, this.kaapiTimer > 0, this.headstartActive);
     const dz = speed * dt;
     this.trackScroll += dz;
-    this.distance += dz * 0.55;
+    this.distance += dz * METRES_PER_UNIT;
     const baseMult = getEffectiveMultiplier(this.profile);
     const mult = this.multiplierTimer > 0 ? baseMult * 2 : baseMult;
-    this.score += dz * mult * (this.kaapiTimer > 0 || this.headstartActive ? 1.8 : 1.0);
+    this.score += dz * METRES_PER_UNIT * mult * (this.kaapiTimer > 0 || this.headstartActive ? 1.5 : 1.0);
 
     if (!this.initialNextStationAnnounced && this.distance >= 40) {
       this.initialNextStationAnnounced = true;
@@ -725,7 +745,8 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       this.nextWaveZ = -145 - Math.max(26, 36 - this.distance * 0.004);
     }
 
-    const supports: SupportBox[] = [];
+    const supports = this.supportsScratch;
+    supports.length = 0;
     for (const h of this.hazards) {
       if (!h.active) continue;
       h.prevZStart = h.zStart;
@@ -733,7 +754,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       const moveZ = dz + h.speedOffset * dt;
       h.zStart += moveZ;
       h.zEnd += moveZ;
-      if (h.kind.startsWith('train')) {
+      if (h.kind.startsWith('train') && h.zStart >= -1 && h.zEnd <= 1) {
         const rampLen = h.rampLength ?? 0;
         const bodyFrontZ = h.kind === 'train_ramp' ? h.zStart - rampLen : h.zStart;
         supports.push({
@@ -748,6 +769,9 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       }
     }
 
+    this.player.activeBoardPerk = this.hoverboardTimer > 0
+      ? HOVERBOARDS.find((b) => b.id === this.profile.selectedHoverboard)?.perk ?? null
+      : null;
     const events = stepPlayerPhysics(this.player, dt, supports, this.weather);
     if (events.switchedLane) {
       this.sound.playWhoosh(1.1);
@@ -756,7 +780,8 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       }
     }
     if (events.jumped) this.sound.playJump();
-    if (events.rolled) this.sound.playRoll();
+    if (events.slammed) this.sound.playFastFallThud();
+    else if (events.rolled) this.sound.playRoll();
 
     for (let i = this.stations.length - 1; i >= 0; i--) {
       const s = this.stations[i];
@@ -796,7 +821,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       if (pt.z > 24) this.portals.splice(i, 1);
     }
 
-    const invincible = this.kaapiTimer > 0 || this.droneTimer > 0;
+    const invincible = this.headstartActive || this.kaapiTimer > 0 || this.droneTimer > 0;
     for (let i = this.hazards.length - 1; i >= 0; i--) {
       const h = this.hazards[i];
       if (h.active) {
@@ -816,10 +841,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
           return;
         } else if (res === 'shield_break') {
           this.hoverboardTimer = 0;
-          this.hoverboardCooldown = Math.max(
-            6,
-            HOVERBOARD_COOLDOWN - ((this.profile.upgrades.hoverboard ?? 1) - 1) * 1.4,
-          );
+          this.hoverboardCooldown = getBoardCooldown(this.profile);
           this.stumbleGraceTimer = 1.05;
           this.hitstopTimer = 0.055;
           this.cameraTrauma = 0.72;
@@ -836,31 +858,14 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
           }
           this.chaserTimer = STUMBLE_CHASE_WINDOW;
           this.stumbleGraceTimer = 0.28;
-          const isTrain = h.kind.startsWith('train');
-          if (isTrain) {
-            const trainX = LANE_POSITIONS[h.lane];
-            const pushDir =
-              this.player.x < trainX
-                ? -1
-                : this.player.x > trainX
-                  ? 1
-                  : h.lane > 0
-                    ? -1
-                    : 1;
-            const bounceLane = Math.max(0, Math.min(2, h.lane + pushDir));
-            this.player.lane = bounceLane;
-            this.player.lastSafeLane = bounceLane;
-            this.player.x = pushDir < 0 ? Math.min(this.player.x, trainX - 1.85) : Math.max(this.player.x, trainX + 1.85);
-          } else {
-            h.active = false;
-          }
+          bounceFromHazard(this.player, h.lane);
           this.cameraTrauma = 0.55;
           this.sound.playStumble();
           this.showCallout('SWALPA WATCH OUT!', '#EF4444');
         } else if (res === 'close_call') {
           h.closeCallTriggered = true;
           this.closeCalls++;
-          this.score += 120 * mult;
+          this.score += 55 * mult;
           this.sound.playCloseCall();
           this.showCallout(CLOSE_CALL_QUIPS[this.closeCalls % CLOSE_CALL_QUIPS.length], '#FFD60A');
         }
@@ -887,7 +892,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       ) {
         tk.collected = true;
         this.runTokens++;
-        this.score += 25 * mult;
+        this.score += 12 * mult;
         this.sound.playToken();
         this.spawnBurst(tk.x, tk.y, tk.z, '#FFD60A', 5);
         this.tokens.splice(i, 1);
@@ -933,7 +938,6 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     }
     this.stepParticles(dt);
 
-    if (this.elapsed - this.lastHudPush >= 0.1) this.pushHud(false);
   }
 
   private stepParticles(dt: number): void {
@@ -955,7 +959,9 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
   private project(wx: number, wy: number, wz: number): ProjectedPoint | null {
     const portrait = this.height > this.width;
     const camX = this.mode === 'title' ? 0 : this.player.x * 0.42;
-    const camY = (this.mode === 'title' ? 3.5 : 5.2 + this.player.y * 0.55) + (portrait ? 0.6 : 0);
+    const camY = this.mode === 'title'
+      ? (portrait ? 3.75 : 3.25)
+      : (portrait ? 5.8 : 5.2) + this.player.y * 0.55;
     const camZ = this.mode === 'title' ? 8.2 : portrait ? 10.6 : 9.4;
 
     const shake = this.cameraTrauma * this.cameraTrauma;
@@ -965,9 +971,9 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     const depth = camZ - wz;
     if (depth < 0.7) return null;
 
-    const focal = Math.min(this.width, this.height) * (portrait ? 1.02 : 0.92);
+    const focal = Math.min(this.width * 1.02, this.height * (this.mode === 'title' ? 0.8 : 0.92));
     const scale = focal / depth;
-    const horizonY = this.height * (portrait ? 0.41 : 0.43);
+    const horizonY = this.height * (portrait ? 0.41 : 0.35);
 
     const sx = this.width * 0.5 + (wx - camX + shakeX) * scale;
     const sy = horizonY - (wy - camY + shakeY) * scale;
@@ -978,31 +984,32 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
-    const horizonY = h * (h > w ? 0.41 : 0.43);
+    const horizonY = h * (h > w ? 0.41 : 0.35);
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
     // 1. Sky / Underground Backdrop
+    const skyline = horizonY / h;
     const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
     if (this.zone === 'underground') {
       skyGrad.addColorStop(0, '#0D081A');
-      skyGrad.addColorStop(0.45, '#1D1135');
+      skyGrad.addColorStop(skyline + 0.015, '#1D1135');
       skyGrad.addColorStop(1, '#120B21');
     } else if (this.weather === 'heavy_monsoon') {
       skyGrad.addColorStop(0, '#1E293B');
-      skyGrad.addColorStop(0.42, '#475569');
-      skyGrad.addColorStop(0.46, '#1B4332');
+      skyGrad.addColorStop(skyline, '#475569');
+      skyGrad.addColorStop(skyline + 0.015, '#1B4332');
       skyGrad.addColorStop(1, '#0F291E');
     } else if (this.weather === 'light_rain') {
       skyGrad.addColorStop(0, '#5B7C9E');
-      skyGrad.addColorStop(0.42, '#9CB8D4');
-      skyGrad.addColorStop(0.46, '#266340');
+      skyGrad.addColorStop(skyline, '#9CB8D4');
+      skyGrad.addColorStop(skyline + 0.015, '#266340');
       skyGrad.addColorStop(1, '#1A472D');
     } else {
       skyGrad.addColorStop(0, '#38BDF8');
-      skyGrad.addColorStop(0.42, '#93E2FE');
-      skyGrad.addColorStop(0.45, '#2E7D4E');
+      skyGrad.addColorStop(skyline, '#93E2FE');
+      skyGrad.addColorStop(skyline + 0.015, '#2E7D4E');
       skyGrad.addColorStop(1, '#1F5A38');
     }
     ctx.fillStyle = skyGrad;
@@ -1056,7 +1063,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     for (const hObj of this.hazards) {
       if (!hObj.active) continue;
       if (hObj.zEnd > 14 || hObj.zStart < -135) continue;
-      const sortZ = (hObj.zStart + hObj.zEnd) * 0.5;
+      const sortZ = hObj.kind.startsWith('train') ? hObj.zEnd : (hObj.zStart + hObj.zEnd) * 0.5;
       drawables.push({
         z: sortZ,
         draw: () => this.drawHazard(ctx, hObj),
@@ -1406,7 +1413,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       }
     } else {
       // Concrete Metro Pillar / BBMP Barricade
-      const pw = pBase.scale * 1.4;
+      const pw = bw;
       ctx.fillStyle = '#94A3B8';
       ctx.fillRect(pBase.sx - pw * 0.5, pTop.sy, pw, bh);
       ctx.fillStyle = '#FFD60A';
@@ -1421,8 +1428,11 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
 
   private drawTrain(ctx: CanvasRenderingContext2D, h: Hazard2D): void {
     const x = LANE_POSITIONS[h.lane];
-    const bodyFrontZ = h.kind === 'train_ramp' ? h.zStart - (h.rampLength ?? 0) : h.zStart;
+    // Clip at the camera instead of dropping a whole train halfway across its roof.
+    const cameraZ = this.mode === 'title' ? 8.2 : this.height > this.width ? 10.6 : 9.4;
+    const bodyFrontZ = Math.min(cameraZ - 0.8, h.zStart - (h.rampLength ?? 0));
     const bodyBackZ = h.zEnd;
+    if (bodyBackZ >= bodyFrontZ) return;
 
     const fBL = this.project(x - 1.32, 0, bodyFrontZ);
     const fBR = this.project(x + 1.32, 0, bodyFrontZ);
@@ -1607,8 +1617,9 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
 
     const s = pFeet.scale;
     const rolling = this.player.rollTimer > 0;
-    const bodyScaleY = rolling ? 0.56 : 1;
-    const stride = this.mode === 'playing' && !rolling ? Math.sin(this.elapsed * 18) : 0;
+    const riding = this.hoverboardTimer > 0;
+    const running = this.mode === 'playing' && this.player.grounded && !rolling && !riding;
+    const stride = running ? Math.sin(this.elapsed * 16.5) : 0;
 
     // Auto-Rickshaw Hoverboard underneath feet when active
     if (this.hoverboardTimer > 0) {
@@ -1630,51 +1641,88 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       ctx.strokeRect(pFeet.sx - s * 0.9, pFeet.sy - s * 2.45, s * 1.8, s * 0.22);
     }
 
-    // Legs
-    ctx.fillStyle = hexNum(charSpec.secondaryColor);
-    ctx.fillRect(pFeet.sx - s * 0.32, pFeet.sy - s * 0.72 * bodyScaleY + stride * s * 0.08, s * 0.26, s * 0.68 * bodyScaleY);
-    ctx.fillRect(pFeet.sx + s * 0.06, pFeet.sy - s * 0.72 * bodyScaleY - stride * s * 0.08, s * 0.26, s * 0.68 * bodyScaleY);
+    ctx.save();
+    ctx.translate(pFeet.sx, pFeet.sy - (riding ? s * 0.36 : 0));
+    ctx.scale(s, s);
+    ctx.rotate(Math.max(-0.18, Math.min(0.18, this.player.vx * 0.006)));
+    const ink = '#1A1423';
+    const skin = hexNum(charSpec.skinColor);
+    const hair = hexNum(charSpec.hairColor);
+    const jacket = hexNum(charSpec.primaryColor);
+    const shoes = this.sneakersTimer > 0 ? '#68FF95' : hexNum(charSpec.shoeColor);
+    const front = this.mode === 'title';
 
-    // Shoes
-    ctx.fillStyle = hexNum(charSpec.shoeColor);
-    ctx.fillRect(pFeet.sx - s * 0.34, pFeet.sy - s * 0.16 + stride * s * 0.08, s * 0.3, s * 0.16);
-    ctx.fillRect(pFeet.sx + s * 0.04, pFeet.sy - s * 0.16 - stride * s * 0.08, s * 0.3, s * 0.16);
+    const block = (x: number, y: number, w: number, h: number, color: string, r = 0.07) => {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 0.034;
+      ctx.stroke();
+    };
 
-    // Torso
-    const torsoH = s * 0.74 * bodyScaleY;
-    const torsoY = pFeet.sy - s * 1.42 * bodyScaleY;
-    ctx.fillStyle = hexNum(charSpec.primaryColor);
-    ctx.fillRect(pFeet.sx - s * 0.42, torsoY, s * 0.84, torsoH);
-    ctx.strokeStyle = '#1A1423';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(pFeet.sx - s * 0.42, torsoY, s * 0.84, torsoH);
-
-    // Backpack / ID lanyard detail
-    ctx.fillStyle = this.mode === 'title' ? '#FFD60A' : '#1E293B';
-    ctx.fillRect(pFeet.sx - s * 0.22, torsoY + torsoH * 0.15, s * 0.44, torsoH * 0.62);
-
-    // Head
-    const headSize = s * 0.54;
-    const headY = torsoY - headSize - s * 0.04;
-    ctx.fillStyle = hexNum(charSpec.skinColor);
-    ctx.fillRect(pFeet.sx - headSize * 0.5, headY, headSize, headSize);
-    ctx.fillStyle = hexNum(charSpec.hairColor);
-    ctx.fillRect(pFeet.sx - headSize * 0.52, headY - headSize * 0.1, headSize * 1.04, headSize * 0.36);
-
-    // Eyes on lobby front view
-    if (this.mode === 'title') {
-      ctx.fillStyle = '#1A1423';
-      ctx.fillRect(pFeet.sx - headSize * 0.24, headY + headSize * 0.44, headSize * 0.12, headSize * 0.14);
-      ctx.fillRect(pFeet.sx + headSize * 0.12, headY + headSize * 0.44, headSize * 0.12, headSize * 0.14);
+    if (rolling) {
+      // Tuck completely below the gantry, including the head.
+      ctx.translate(0, -0.46);
+      ctx.rotate(-this.player.rollTimer * Math.PI * 2 / ROLL_DURATION);
+      block(-0.42, -0.42, 0.84, 0.84, jacket, 0.42);
+      block(-0.24, -0.42, 0.48, 0.36, hair, 0.16);
+      block(-0.19, 0.15, 0.38, 0.23, shoes);
+      ctx.restore();
+      return;
     }
 
-    ctx.strokeStyle = '#1A1423';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(pFeet.sx - headSize * 0.5, headY, headSize, headSize);
+    const lift = this.player.grounded ? 0 : 0.2;
+    for (const side of [-1, 1]) {
+      const foot = side * (riding ? 0.34 : 0.18);
+      const step = Math.max(0, side * stride) * 0.28 + (side < 0 ? lift : 0);
+      block(foot - 0.12, -0.77, 0.24, 0.72 - step, hexNum(charSpec.secondaryColor));
+      block(foot - 0.15, -0.18 - step, 0.3, 0.18, shoes);
+    }
+
+    ctx.translate(0, -Math.abs(stride) * 0.045);
+    ctx.scale(this.player.scaleX, this.player.scaleY);
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.translate(side * 0.34, -1.28);
+      ctx.rotate(-side * (riding ? 1.14 : 0.24 + lift * 2) + stride * 0.16);
+      const arm = 0.48 + stride * side * 0.13;
+      block(-0.1, 0, 0.2, arm, jacket);
+      block(-0.09, arm - 0.03, 0.18, 0.18, skin);
+      ctx.restore();
+    }
+    block(-0.36, -1.42, 0.72, 0.76, jacket, 0.16);
+    if (front) {
+      block(-0.035, -1.35, 0.07, 0.36, '#FFD60A');
+      block(-0.1, -1.07, 0.2, 0.24, 'white', 0.03);
+    } else {
+      block(-0.27, -1.32, 0.54, 0.61, '#273552', 0.13);
+      block(-0.2, -1.02, 0.4, 0.22, '#40567a');
+      block(-0.14, -1.22, 0.28, 0.06, shoes);
+    }
+
+    block(-0.34, -1.98, 0.68, 0.63, front ? skin : hair, 0.26);
+    if (front) {
+      block(-0.35, -2, 0.7, 0.25, hair, 0.12);
+      for (const side of [-1, 1]) block(side * 0.14 - 0.025, -1.66, 0.05, 0.08, ink);
+      ctx.beginPath();
+      ctx.arc(0, -1.55, 0.09, 0.35, Math.PI - 0.35);
+      ctx.stroke();
+    }
+    if (charSpec.id === 'techie') {
+      ctx.beginPath();
+      ctx.arc(0, -1.68, 0.37, Math.PI, 2 * Math.PI);
+      ctx.lineWidth = 0.05;
+      ctx.strokeStyle = shoes;
+      ctx.stroke();
+      for (const side of [-1, 1]) block(side * 0.36 - 0.07, -1.72, 0.14, 0.25, shoes);
+    }
+    ctx.restore();
   }
 
   private drawChaser(ctx: CanvasRenderingContext2D, z: number): void {
-    const p = this.project(this.player.x * 0.88, 0, z);
+    const p = this.project(this.player.x * 0.88 - 0.95, 0, z);
     if (!p) return;
     const s = p.scale;
     const stride = Math.sin(this.elapsed * 20) * s * 0.08;
@@ -1755,7 +1803,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
     if (this.sneakersTimer > 0) activePowerUps.push({ type: 'sneakers', remaining: this.sneakersTimer, duration: this.sneakersDuration });
     if (this.multiplierTimer > 0) activePowerUps.push({ type: 'multiplier', remaining: this.multiplierTimer, duration: this.multiplierDuration });
 
-    const maxCd = Math.max(6, HOVERBOARD_COOLDOWN - ((this.profile.upgrades.hoverboard ?? 1) - 1) * 1.4);
+    const maxCd = getBoardCooldown(this.profile);
     const cdRatio =
       this.hoverboardTimer > 0
         ? this.hoverboardTimer / Math.max(1, this.hoverboardDuration)
@@ -1777,14 +1825,14 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
         tokens: this.runTokens,
         multiplier,
         multiplierBoosted,
-        hoverboardReady: this.hoverboardTimer <= 0 && this.hoverboardCooldown <= 0,
+        hoverboardReady: this.hoverboardTimer <= 0 && this.hoverboardCooldown <= 0 && this.droneTimer <= 0,
         hoverboardActive: this.hoverboardTimer > 0,
         hoverboardCooldownRatio: cdRatio,
         headstartRemaining,
         headstartActive: this.headstartActive,
         kaapiActive: this.kaapiTimer > 0,
         activePowerUps,
-        fps: 60,
+        fps: Math.round(1 / this.frameDuration),
         drawCalls: 1,
       });
     }
@@ -1805,7 +1853,7 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
       stationBannerVisible: this.stationBannerTimer > 0 && this.activeStationBanner !== null,
       stationBannerKind: this.stationBannerKind,
       activePowerUps,
-      hoverboardReady: this.hoverboardTimer <= 0 && this.hoverboardCooldown <= 0,
+      hoverboardReady: this.hoverboardTimer <= 0 && this.hoverboardCooldown <= 0 && this.droneTimer <= 0,
       hoverboardCooldownRatio: cdRatio,
       hoverboardActive: this.hoverboardTimer > 0,
       kaapiActive: this.kaapiTimer > 0,
@@ -1821,14 +1869,20 @@ export class Canvas2DRunnerEngine implements RunnerEngine {
   }
 
   private startLoop(): void {
-    const tick = () => {
+    const tick = (now: number) => {
       if (this.disposed) return;
-      const now = performance.now();
-      const rawDt = Math.max(0.001, (now - this.lastTs) / 1000);
-      this.lastTs = now;
-      this.stepSimulation(rawDt);
-      this.renderFrame();
       this.frameHandle = window.requestAnimationFrame(tick);
+      const rawDt = Math.max(0, (now - this.lastTs) / 1000);
+      this.lastTs = now;
+      if (this.mode === 'paused' || this.mode === 'gameover') return;
+      if (rawDt > 0) this.frameDuration += (rawDt - this.frameDuration) * 0.08;
+      if (this.mode === 'playing') {
+        this.clock.advance(rawDt, this.advanceRun);
+        if (this.mode === 'playing') this.pushHud(false);
+      } else {
+        this.stepSimulation(Math.min(rawDt, MAX_FRAME_DT));
+      }
+      this.renderFrame();
     };
     this.frameHandle = window.requestAnimationFrame(tick);
   }
