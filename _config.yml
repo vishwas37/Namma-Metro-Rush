@@ -1,0 +1,16 @@
+# Pages publishes from the repository root. Keep the Vite entry local
+# and render the production entry at /index.html instead.
+exclude:
+  - index.html
+  - README.md
+  - assets/aistudio
+  - bun.lock
+  - metadata.json
+  - package.json
+  - package-lock.json
+  - public
+  - src
+  - tsconfig.json
+  - vite.config.ts
+  - node_modules
+  - dist
