@@ -1,0 +1,48 @@
+name: Verify live GitHub Pages assets
+on:
+  push:
+    branches: [pages-build]
+    paths: [.github/workflows/check-published-pages.yml]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check HTTPS pages and compare served assets with the release
+        run: |
+          node --input-type=module <<'JS'
+          import {createHash} from 'node:crypto';
+          import assert from 'node:assert/strict';
+          import {setTimeout as delay} from 'node:timers/promises';
+          const targets = [{"base":"https://vishwas37.github.io/The-Unbreakable-Ledger-3D/","files":[["assets/index-B7Y5XGV3.js","6d7078291d5499055e15350f4b72c116c620eecd"],["assets/index-vBGA6AWW.css","39f97f980fde745130ab23d58cd1a76fa68d488c"],["fonts/Noto-LICENSE.txt","e9dbd010263dc0310e027d02e898786966995c5b"],["fonts/NotoSansKannada-Bold.ttf","89cd4827cb0b0d1513036e6ec2659d05b44cc8b7"]]},{"base":"https://vishwas37.github.io/Namma-Metro-Rush/","files":[["app.webmanifest","8fdef1c0947368ed188f174da8396a6584d96fb7"],["assets/MetroRunnerEngine-CT1f-GOD.js","97c04d9a476005e570f2552ca98c9e7faad31019"],["assets/fredoka-latin-wght-normal-DM6njrJ3.woff2","8d290e33894ad1c8d3a525017642e13107c237aa"],["assets/index-CbxR1FiV.js","3af776088f705132f68982c729e51b270ac1f5ea"],["assets/index-cEKFxpVG.css","04a9ce7fb0ddcf64a6093ca16148d9074ded68af"],["assets/noto-sans-kannada-kannada-wght-normal-DuwB-P8d.woff2","a2ecbef632f2a6b16a1ef4b767e3bc329e1c8a27"],["assets/titan-one-latin-400-normal-DwVbh4mi.woff2","2d20b799b4c8c72a95e56a5d3f378dc0347fbae4"],["metro-192.png","485e233ea0185ef21b4062e032db15701f51ee94"],["metro-512.png","2e5ed9ac88448bb7685c7f376277df07ff38b451"]]},{"base":"https://vishwas37.github.io/Redline-Post-Quantum-Generator/","files":[["assets/index-B0cASIvA.js","908e54f6fb2f6989df8680f748b39d977eef89cf"],["assets/index-D4ItnZrD.css","d50a299cc18c198b09928d29f92c4285d0fef3cf"],["redline-pq-banner.svg","c00a910e762681c00273c7d54f1b84788b53e859"],["redline-pq-thresholds.svg","e4a503527d9b22cab0bfdf70f2b35335f0491f28"]]}];
+          async function get(url) {
+            const response = await fetch(url, {redirect:'error',signal:AbortSignal.timeout(15000)});
+            assert.equal(response.status,200,url+' HTTP '+response.status);
+            return response;
+          }
+          async function check({base,files}) {
+            const page = await get(base);
+            const html = await page.text();
+            assert(!html.includes('/src/main.tsx'), 'Source entry still served');
+            for (const [path,sha] of files) {
+              if(path.startsWith('assets/index-'))assert(html.includes(path),'Waiting for '+path);
+              const res = await get(base+path);
+              const bytes = Buffer.from(await res.arrayBuffer());
+              const hash = createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
+              assert.equal(hash,sha,base+path);
+              if (path.endsWith('.js')) assert(res.headers.get('content-type').includes('javascript'));
+            }
+            console.log('Verified HTTP 200',base,html.match(/<title>(.*?)<\/title>/)?.[1],files.length,'asset hashes matched');
+          }
+          await Promise.all(targets.map(async t=>{
+            for(let n=1;n<=8;n++) {
+              try { await check(t);return; }
+              catch(err) {
+                console.log(t.base,err.message);
+                if(n===8)throw err;
+                await delay(12000);
+              }
+            }
+          }));
+          JS
