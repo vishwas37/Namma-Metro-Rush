@@ -1,0 +1,77 @@
+name: Build the GitHub Pages site
+on:
+  push:
+    branches: [pages-build]
+    paths: [.github/workflows/build-pages.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Build for the repository path
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund --ignore-scripts
+          else
+            npm install --no-audit --no-fund --ignore-scripts
+          fi
+          npm run build -- --base="./"
+          test -s dist/index.html
+          test -z "$(find dist -type l -print -quit)"
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          const html=fs.readFileSync('dist/index.html','utf8');
+          const refs=[...html.matchAll(/(?:src|href)="([^"]+)"/g)].map(m=>m[1]).filter(s=>!s.includes(':')&&!s.startsWith('#'));
+          assert(refs.some(s=>s.endsWith('.js')));
+          for (const path of refs) {
+            assert(!path.startsWith('/'),path);
+            assert(fs.existsSync('dist/'+path.split(/[?#]/)[0]),path);
+          }
+          console.log('Verified local assets',refs);
+          JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: site
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+  stage:
+    needs: build
+    permissions:
+      contents: write
+      pages: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+      - name: Stage only the static files on the build branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pages" --jq '[.html_url,.build_type,.source.branch]' || echo 'No existing Pages configuration returned'
+          test -s "$RUNNER_TEMP/site/index.html"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/pages-index"
+          git --work-tree="$RUNNER_TEMP/site" add -f --all
+          git ls-files --error-unmatch index.html
+          tree=$(git write-tree)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          commit=$(git commit-tree "$tree" -p "$GITHUB_SHA" -m "Stage compiled Vite site for GitHub Pages")
+          git push origin "$commit:refs/heads/pages-build"
+          echo "Staged $commit"
